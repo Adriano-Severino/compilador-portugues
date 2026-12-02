@@ -196,6 +196,7 @@ impl<'a> LlvmGenerator<'a> {
                 }
             }
             ast::Tipo::Lista(_) => "%array*".to_string(),
+            ast::Tipo::Delegado(_) | ast::Tipo::Funcao(_, _) => "{ i8*, i8* }".to_string(),
             _ => panic!("Tipo LLVM não mapeado para armazenamento: {:?}", tipo),
         }
     }
@@ -226,6 +227,7 @@ impl<'a> LlvmGenerator<'a> {
                 format!("%class.{0}*", sanitized_name)
             }
             ast::Tipo::Lista(_) => "%array**".to_string(),
+            ast::Tipo::Delegado(_) | ast::Tipo::Funcao(_, _) => "{ i8*, i8* }*".to_string(),
             _ => panic!("Não é possível criar um ponteiro para o tipo: {:?}", tipo),
         }
     }
@@ -256,6 +258,7 @@ impl<'a> LlvmGenerator<'a> {
                 }
             }
             ast::Tipo::Lista(_) => "%array*".to_string(),
+            ast::Tipo::Delegado(_) | ast::Tipo::Funcao(_, _) => "{ i8*, i8* }".to_string(),
             _ => panic!("Tipo LLVM não mapeado para argumento: {:?}", tipo),
         }
     }
@@ -272,10 +275,10 @@ impl<'a> LlvmGenerator<'a> {
         classes.sort();
         for fqn in classes {
             let entries = self.compute_vtable_for(&fqn);
-            // Índices
+            // Índices (slot 0 é a tag de tipo; métodos começam em 1)
             let mut index = HashMap::new();
             for (i, (name, _)) in entries.iter().enumerate() {
-                index.insert(name.clone(), i);
+                index.insert(name.clone(), i + 1);
             }
             self.vtable_index.insert(fqn.to_string(), index);
             self.vtables.insert(fqn.to_string(), entries);
@@ -295,7 +298,7 @@ impl<'a> LlvmGenerator<'a> {
             if let Some(base_entries) = self.vtables.get(&base_fqn) {
                 let mut index = HashMap::new();
                 for (i, (name, _)) in base_entries.iter().enumerate() {
-                    index.insert(name.clone(), i);
+                    index.insert(name.clone(), i + 1);
                 }
                 self.vtable_index.insert(mangled_name.clone(), index);
                 self.vtables.insert(mangled_name, base_entries.clone());
@@ -368,14 +371,42 @@ impl<'a> LlvmGenerator<'a> {
             let is_local = local_classes.contains(&fqn) || fqn.contains('$');
             let is_external = !is_local && self.type_checker.biblioteca_externa.is_some();
             let sym = self.vtable_global_symbol(&fqn);
+            let entries = self.vtables.get(&fqn).cloned().unwrap_or_default();
 
             if is_external {
-                self.header
-                    .push_str(&format!("{0} = external global [0 x i8*], align 8\n", sym));
+                let n = entries.len() + 1;
+                self.header.push_str(&format!(
+                    "{0} = external global [{1} x i8*], align 8\n",
+                    sym, n
+                ));
                 continue;
             }
 
-            let entries = self.vtables.get(&fqn).cloned().unwrap_or_default();
+            // Tag única por classe (seu nome FQN) no slot 0 da vtable.
+            // Sem ela, vtables vazios ou com métodos idênticos seriam
+            // fundidos pelo linker (ICF) e o type-test de exceções por
+            // endereço de vtable deixaria de distinguir as classes.
+            let name_sym = format!(
+                "@.clsname.{}",
+                fqn.chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>()
+            );
+            let name_len = fqn.len();
+            self.header.push_str(&format!(
+                "{0} = private constant [{1} x i8] c\"{2}\", align 1\n",
+                name_sym, name_len, fqn
+            ));
+            let tag_elem = format!(
+                "i8* bitcast ([{0} x i8]* {1} to i8*)",
+                name_len, name_sym
+            );
             let elems: Vec<String> = entries
                 .iter()
                 .map(|(metodo_nome, decl_cls)| {
@@ -422,13 +453,11 @@ impl<'a> LlvmGenerator<'a> {
                     )
                 })
                 .collect();
-            // Caso sem entradas, cria um array vazio de i8*
-            let count = elems.len();
-            let array_elems = if count == 0 {
-                String::new()
-            } else {
-                elems.join(", ")
-            };
+            // Slot 0 = tag de tipo; slots 1..N = métodos virtuais
+            let mut all_elems = vec![tag_elem];
+            all_elems.extend(elems);
+            let count = all_elems.len();
+            let array_elems = all_elems.join(", ");
             self.header.push_str(&format!(
                 "{0} = global [{1} x i8*] [ {2} ], align 8\n",
                 sym, count, array_elems

@@ -27,6 +27,7 @@ pub struct VerificadorTipos<'a> {
     pub classes: HashMap<String, &'a DeclaracaoClasse>,
     pub interfaces: HashMap<String, &'a ast::DeclaracaoInterface>,
     pub enums: HashMap<String, &'a DeclaracaoEnum>,
+    pub delegados: HashMap<String, &'a DeclaracaoDelegado>,
     pub resolved_classes: HashMap<String, ResolvedClassInfo<'a>>,
     pub(crate) erros: Vec<ErroCompilador>,
     // Biblioteca externa carregada (metadados .pbl sem conversão para AST)
@@ -38,6 +39,8 @@ pub struct VerificadorTipos<'a> {
     /// >0 quando o comando verificado está dentro de um bloco `tente`/`capture`
     /// (usado para validar `falhe;` sem expressão, que só relança exceção capturada).
     pub(crate) em_contexto_excecao: usize,
+    /// Tipo de retorno esperado da função/método sendo verificado atualmente.
+    pub(crate) retorno_atual: Option<Tipo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

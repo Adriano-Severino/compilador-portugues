@@ -1,6 +1,6 @@
 # Exceções (`tente` / `capture` / `finalmente` / `falhe`)
 
-> **Status:** lexer, parser e AST implementados (A.3.2) — programas com `tente`/`capture`/`finalmente`/`falhe` **parseiam**. Type checker valida estrutura básica; execução nos backends está planejada em A.3.4–A.3.7.
+> **Status:** implementado nos backends bytecode/interpretador (A.3.2–A.3.5), LLVM IR (A.3.6) e CIL/.NET (A.3.7) — `tente`/`capture`/`finalmente`/`falhe` compilam para `.pbc`, para binário nativo via `invoke`/`landingpad` + ABI `__cxa_*` (libc++abi/libunwind) e para regiões `.try`/`.catch`/`.finally` do ILASM executáveis no runtime .NET, com captura por tipo, filtro `quando`, `finally` em todos os caminhos (inclusive `retorne`) e propagação entre funções. Console e `.pbl` ainda rejeitam programas com exceções. A hierarquia `Sistema.Erros` da stdlib está implementada em A.3.8: nativos de I/O (`Arquivo`, `Diretorio`, `Leitor`) lançam `ErroIo` e `Json.Desserializar` lança `ErroFormato` em falhas reais, capturáveis nos três backends (ver `exemplos/excecoes_stdlib.pr`).
 
 Por do Sol adota um modelo de exceções inspirado em C#: exceções são objetos de classes que herdam de `Sistema.Erros.Erro`, podem ser lançadas com `falhe`, capturadas por tipo com `capture` e sempre têm um bloco `finalmente` executado em todos os caminhos.
 
@@ -104,7 +104,7 @@ Exceções são classes normais. Toda exceção herda de `Sistema.Erros.Erro`, q
 | `Mensagem` | `texto` | Mensagem descritiva do erro |
 | `Pilha` | `texto` | Pilha de chamadas no momento do lançamento |
 
-Hierarquia inicial proposta (implementada em A.3.8):
+Hierarquia implementada em `sistema-padrao/src/sistema/erros/erros.pr` (A.3.8):
 
 ```
 Sistema.Erros.Erro            — erro genérico (base de todas)
@@ -135,6 +135,7 @@ Referências para as tarefas seguintes:
 - **A.3.3 (type checker):** validar ordem dos captures (tipo mais específico primeiro), tipo do binding, tipo do argumento de `falhe`, e resolução de `Sistema.Erros.*`.
 - **A.3.4 (runtime):** exceção carrega tipo, mensagem, pilha de chamadas e referência de causa; `finally` executa em todos os caminhos incluindo retorno e exceção não capturada.
 - **A.3.5 (bytecode):** opcodes de throw/catch ou tabela de handlers no `.pbc`; interpretador mantém pilha de exceção em modo debug.
-- **A.3.6 (LLVM):** `invoke`/`landingpad`/`resume`/`cleanup`; personality function adequada.
-- **A.3.7 (CIL):** regiões `.try`/`.catch`/`.finally` válidas executáveis no runtime .NET.
+- **A.3.6 (LLVM) — implementado:** `invoke`/`landingpad`/`resume` com personality `__gxx_personality_seh0`; todas as exceções compartilham um único typeinfo (`@.porsol_tinfo`) e o dispatch por classe é feito no codegen comparando o ponteiro do vtable do objeto com os subtipos conhecidos. `retorne` dentro de `tente` usa valor de retorno pendente (`%eh.ret`); propagação entre `tente` aninhados usa `__cxa_rethrow` via helper `@porsol_rethrow` (`porsol_eh.c`). O link de programas com EH usa clang llvm-mingw com `-lc++abi -lunwind -lc++` (requer essas DLLs no PATH em Windows).
+- **A.3.7 (CIL) — implementado:** cada `tente` emite um `catch` único de `[System.Runtime]System.Exception` com dispatch manual por `isinst`/`brfalse` para cada `capture` (preserva ordem, subtipos e filtro `quando`; exceção sem capture correspondente é relançada com `throw`). Classes-raiz de erro estendem `System.Exception` e seu `base(...)` é mapeado para os construtores de `System.Exception`. Como `ret` é inválido dentro de regiões protegidas, `retorne` em `tente`/`capture` guarda o valor num local pendente e sai com `leave` para um epílogo do método (equivalente ao `%eh.ret` do LLVM). Quando há `capture` + `finally`, o `finally` é emitido como região `.try` externa aninhada — a forma `.try{}catch{}finally{}` do ilasm não estende a proteção do `finally` sobre os handlers `catch` e gera `InvalidProgramException`.
+- **A.3.8 (`Sistema.Erros` na stdlib) — implementado:** `sistema-padrao/src/sistema/erros/erros.pr` define `Erro` (`Mensagem`, `Pilha`) e os derivados `ErroArgumento`, `ErroIndice`, `ErroNulo`, `ErroOperacao`, `ErroIo` (+`Codigo`), `ErroFormato`, `ErroEstado`. No bytecode, os nativos retornam `EXC|<fqn>|<mensagem>` e a VM instancia a exceção correspondente; no CIL, as classes `Sistema.Erros.*` são mapeadas para a hierarquia `System.*` da BCL (`Erro`→`System.Exception`, `ErroIo.Codigo`↔`HResult`); no LLVM, os objetos são `PorsolObj` do runtime C — nativos que falham registram uma exceção pendente (`porsol_raise_erro`) consumida após cada chamada nativa dentro de `tente` (`porsol_take_exc` + `__cxa_throw`), o teste de tipo usa `porsol_obj_is_a` por FQN e o objeto é copiado para storage de `__cxa_allocate_exception` antes do lançamento. `exemplos/excecoes_stdlib.pr` cobre captura por subtipo e por classe base nos três backends.
 - **A.7 (async):** `assíncrona`/`aguarde` deve propagar exceções através de `Tarefa<T>`; exceção dentro de task é re-lançada no `aguarde`.

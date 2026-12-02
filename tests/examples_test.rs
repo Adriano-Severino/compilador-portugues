@@ -336,3 +336,38 @@ publico função vazio Principal() {
         "saida incorreta do programa minimo"
     );
 }
+
+#[test]
+fn test_delegados_example_ok() {
+    let expected = include_str!("../exemplos/delegados.out.txt");
+    assert_example_ok("exemplos/delegados.pr", Some(expected));
+}
+
+#[test]
+fn test_delegado_nulo_dispara_erro_nulo_na_vm() {
+    let temp_dir = repo_root().join("target").join("test-temp-delegado-nulo");
+    std::fs::create_dir_all(&temp_dir).ok();
+    let p = temp_dir.join("delegado_nulo.pr");
+    let src = r#"
+delegado Acao(inteiro x);
+Acao a = nulo;
+a(1);
+"#;
+    std::fs::write(&p, src).unwrap();
+
+    let path_str = p.to_string_lossy().to_string();
+    let (c_code, _c_out, c_err) = run_compiler(&[path_str.as_str(), "--target=bytecode"]);
+    assert_eq!(c_code, 0, "compilacao falhou: {}", c_err);
+
+    let pbc = repo_root().join("build").join("delegado_nulo.pbc");
+    assert!(pbc.exists(), "pbc nao gerado: {}", pbc.display());
+
+    let (i_code, _i_out, i_err) = run_interpreter(&pbc);
+    assert_ne!(i_code, 0, "esperava falha ao invocar delegado nulo");
+    assert!(
+        i_err.contains("ErroNulo") || i_err.to_lowercase().contains("nulo"),
+        "mensagem inesperada ao invocar delegado nulo: {}",
+        i_err
+    );
+}
+

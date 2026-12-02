@@ -38,6 +38,7 @@ extern {
         "falso" => Token::TFalso,
         "classe" => Token::TClasse,
     "interface" => Token::TInterface,
+    "delegado" => Token::TDelegado,
     "enumeração" => Token::TEnumeracao,
     "construtor" => Token::TConstrutor,
         "publico" => Token::TPublico,

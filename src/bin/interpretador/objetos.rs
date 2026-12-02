@@ -19,6 +19,19 @@ pub(crate) async fn criar_objeto(
 ) -> Result<Valor, String> {
     // --- Intercepta instâncias de classes da biblioteca padrão (igual ao CLR do C#) ---
     if eh_classe_stdlib(nome_classe) {
+        // Classes de exceção da stdlib (Sistema.Erros.*) viram objetos de
+        // exceção com Mensagem/Codigo preenchidos a partir do construtor.
+        let fqn_excecao = if nome_classe.contains('.') {
+            nome_classe.to_string()
+        } else {
+            format!("Sistema.Erros.{}", nome_classe)
+        };
+        if fqn_excecao.starts_with("Sistema.Erros.") {
+            return Ok(crate::carregador::objeto_excecao_stdlib(
+                &fqn_excecao,
+                argumentos,
+            ));
+        }
         // Resolve o nome qualificado completo para classes sem namespace explícito
         let fqn = if nome_classe.contains('.') {
             nome_classe.to_string()
@@ -182,6 +195,10 @@ pub(crate) async fn criar_objeto(
             task_counter: vm.task_counter.clone(),
             tasks: vm.tasks.clone(),
             call_stack: Vec::new(),
+            handlers: Vec::new(),
+            pendentes: std::collections::HashMap::new(),
+            excecao_pendente: None,
+            excecao_para_lancar: None,
         };
 
         // Adiciona 'este' e os argumentos ao escopo do construtor.
@@ -197,6 +214,9 @@ pub(crate) async fn criar_objeto(
         }
 
         Box::pin(constructor_vm.run()).await?;
+        if let Some(exc) = constructor_vm.excecao_pendente.take() {
+            vm.excecao_para_lancar = Some(exc);
+        }
     }
 
     Ok(objeto)
@@ -396,9 +416,16 @@ pub(crate) async fn chamar_metodo(
                 task_counter: vm.task_counter.clone(),
                 tasks: vm.tasks.clone(),
                 call_stack: Vec::new(),
+            handlers: Vec::new(),
+            pendentes: std::collections::HashMap::new(),
+            excecao_pendente: None,
+            excecao_para_lancar: None,
             };
 
             Box::pin(vm_metodo.run()).await?;
+            if let Some(exc) = vm_metodo.excecao_pendente.take() {
+                vm.excecao_para_lancar = Some(exc);
+            }
 
             // Pega o valor de retorno da pilha da VM do método
             let valor_retorno = vm_metodo.pilha.pop().unwrap_or(Valor::Nulo);
@@ -484,9 +511,16 @@ pub(crate) async fn chamar_metodo_estatico(
                 task_counter: vm.task_counter.clone(),
                 tasks: vm.tasks.clone(),
                 call_stack: Vec::new(),
+            handlers: Vec::new(),
+            pendentes: std::collections::HashMap::new(),
+            excecao_pendente: None,
+            excecao_para_lancar: None,
             };
 
             Box::pin(vm_metodo.run()).await?;
+            if let Some(exc) = vm_metodo.excecao_pendente.take() {
+                vm.excecao_para_lancar = Some(exc);
+            }
             return Ok(vm_metodo.pilha.pop().unwrap_or(Valor::Nulo));
         } else if eh_classe_stdlib(nome_classe) {
             // Tenta nativo estático pela convenção "Classe::Metodo"

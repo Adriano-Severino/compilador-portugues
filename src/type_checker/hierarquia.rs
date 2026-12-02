@@ -62,6 +62,22 @@ impl<'a> VerificadorTipos<'a> {
                 }
             }
             (Enum(a), Enum(b)) if a == b => true,
+            (Delegado(a), Delegado(b)) => a == b,
+            (Delegado(fqn), Funcao(p_orig, r_orig)) => {
+                if let Some((p_del, r_del)) = self.assinatura_delegado(fqn) {
+                    p_del == *p_orig && r_del == **r_orig
+                } else {
+                    false
+                }
+            }
+            (Funcao(p_dest, r_dest), Delegado(fqn)) => {
+                if let Some((p_del, r_del)) = self.assinatura_delegado(fqn) {
+                    *p_dest == p_del && **r_dest == r_del
+                } else {
+                    false
+                }
+            }
+            (Funcao(p1, r1), Funcao(p2, r2)) => p1 == p2 && r1 == r2,
             (Texto, Inteiro) | (Texto, Booleano) => true,
             (Flutuante, Inteiro) => true,
             (Duplo, Inteiro) => true,

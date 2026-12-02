@@ -207,6 +207,66 @@ fn garantir_lib_tls() -> Option<PathBuf> {
     }
 }
 
+/// Diretórios de bibliotecas reportados por `clang -print-search-dirs`.
+fn clang_library_dirs(clang: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(out) = Command::new(clang).arg("-print-search-dirs").output() {
+        if let Ok(text) = String::from_utf8(out.stdout) {
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("libraries:") {
+                    let rest = rest.trim_start_matches('=').trim();
+                    // Separador da lista: ';' no Windows (paths têm ':'),
+                    // ':' nas demais plataformas.
+                    let sep = if cfg!(windows) { ';' } else { ':' };
+                    for dir in rest.split(sep) {
+                        let d = dir.trim();
+                        if !d.is_empty() {
+                            dirs.push(PathBuf::from(d));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn tem_lib_eh(dirs: &[PathBuf], nome: &str) -> bool {
+    dirs.iter().any(|d| {
+        [".a", ".so", ".dylib"]
+            .iter()
+            .any(|ext| d.join(format!("{}{}", nome, ext)).is_file())
+    })
+}
+
+/// Localiza um clang capaz de linkar o runtime de exceções do Por do Sol
+/// (ABI `__cxa_*` via `invoke`/`landingpad`): precisa prover `libc++abi`,
+/// `libunwind` e `libc++` nos seus search dirs — tipicamente um clang
+/// llvm-mingw (Windows) ou clang com libc++abi instalado (Linux/macOS).
+/// Retorna o executável do clang compatível, se existir.
+/// `libunwind` não é exigido: em Linux o unwind pode vir de libgcc_s e ser
+/// linkado automaticamente pelo driver.
+fn clang_com_runtime_eh() -> Option<PathBuf> {
+    let mut candidatos: Vec<PathBuf> = Vec::new();
+    if let Some(c) = env::var_os("CLANG") {
+        candidatos.push(PathBuf::from(c));
+    }
+    candidatos.push(PathBuf::from("clang"));
+    candidatos.push(clang_executable());
+    candidatos.dedup();
+
+    for clang in candidatos {
+        let dirs = clang_library_dirs(&clang);
+        if dirs.is_empty() {
+            continue;
+        }
+        if tem_lib_eh(&dirs, "libc++abi") && tem_lib_eh(&dirs, "libc++") {
+            return Some(clang);
+        }
+    }
+    None
+}
+
 /// Compila o LLVM IR gerado e vincula o runtime nativo de async/await.
 /// Se existir LLVM IR da biblioteca padrão, também faz linkagem automática.
 ///
@@ -225,6 +285,10 @@ pub fn compilar_llvm_ir_com_runtime(
         .join("src")
         .join("runtime")
         .join("porsol_runtime.c");
+    let eh_runtime_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("runtime")
+        .join("porsol_eh.c");
 
     if !runtime_path.is_file() {
         return Err(format!(
@@ -239,7 +303,27 @@ pub fn compilar_llvm_ir_com_runtime(
         ));
     }
 
-    let mut command = Command::new(clang_executable());
+    // Exceções Por do Sol usam a ABI __cxa_* (invoke/landingpad). O link
+    // precisa de um clang cujos search dirs contenham libc++abi/libc++
+    // (llvm-mingw no Windows); o driver GNU resolve `-l` para arquivos .a,
+    // coisa que o lld-link do clang MSVC não faz para nomes com '+'.
+    // O header sempre declara os símbolos __cxa_*, então o sinal confiável
+    // de uso real é a instrução `landingpad` (só emitida por `tente`).
+    let usa_eh = fs::read_to_string(ll_path)
+        .map(|ir| ir.contains("landingpad"))
+        .unwrap_or(false);
+    let clang_eh = if usa_eh {
+        Some(clang_com_runtime_eh().ok_or_else(|| {
+            "O programa usa exceções, que exigem um clang com libc++abi/libc++ \
+             (ex.: llvm-mingw) no PATH ou na variável CLANG."
+                .to_string()
+        })?)
+    } else {
+        None
+    };
+    let clang = clang_eh.clone().unwrap_or_else(clang_executable);
+
+    let mut command = Command::new(clang);
     command.arg(ll_path);
     command.arg(&runtime_path);
     command.arg(&stdlib_runtime_path);
@@ -270,15 +354,30 @@ pub fn compilar_llvm_ir_com_runtime(
         if let Some(tls_lib) = garantir_lib_tls() {
             command.arg("-DPOR_DO_SOL_HAS_TLS");
             // Dead-strip do TLS não referenciado: /opt:ref no lld-link/MSVC,
-            // --gc-sections no ld ELF.
+            // --gc-sections no ld ELF/MinGW.
             if cfg!(windows) {
-                command.arg("-Wl,/opt:ref");
+                if clang_eh.is_some() {
+                    command.arg("-Wl,--gc-sections");
+                } else {
+                    command.arg("-Wl,/opt:ref");
+                }
                 command.arg("-lbcrypt");
             } else {
                 command.arg("-Wl,--gc-sections");
             }
             command.arg(&tls_lib);
         }
+    }
+
+    // ABI de exceções: __cxa_throw/__cxa_begin_catch/__cxa_end_catch,
+    // __gxx_personality_seh0 e _Unwind_Resume vêm de libc++abi + libunwind
+    // (+ libc++, do qual o libc++abi depende para fallback_malloc/mutex).
+    if usa_eh {
+        command.arg("-lc++abi");
+        command.arg("-lunwind");
+        command.arg("-lc++");
+        // porsol_rethrow (_Unwind_Resume) só existe quando há EH.
+        command.arg(&eh_runtime_path);
     }
 
     let mut output_file = nome_base.to_string();
@@ -291,7 +390,11 @@ pub fn compilar_llvm_ir_com_runtime(
 
     #[cfg(windows)]
     {
-        command.arg("-llegacy_stdio_definitions");
+        // -llegacy_stdio_definitions é específico do driver MSVC; o
+        // clang llvm-mingw usa o CRT UCRT do mingw no lugar.
+        if clang_eh.is_none() {
+            command.arg("-llegacy_stdio_definitions");
+        }
         // Winsock (rede/DNS) e CommandLineToArgvW (Ambiente.Argumentos).
         command.arg("-lws2_32");
         command.arg("-lshell32");
@@ -320,7 +423,7 @@ pub struct GeradorCodigo;
 /* Preflight: exceções ainda não suportadas por nenhum backend         */
 /* ------------------------------------------------------------------ */
 
-fn comando_usa_excecao(comando: &ast::Comando) -> bool {
+pub(crate) fn comando_usa_excecao(comando: &ast::Comando) -> bool {
     match comando {
         ast::Comando::Tente { .. } | ast::Comando::Falhe(_) => true,
         ast::Comando::Se(_, a, b) => {
@@ -378,7 +481,7 @@ fn declaracao_usa_excecao(declaracao: &ast::Declaracao) -> bool {
 }
 
 /// Retorna `true` se o programa contém `tente`/`capture`/`finalmente`/`falhe`.
-/// Nenhum backend implementa exceções ainda; os geradores rejeitam esses
+/// Os backends que não suportam exceções (console, `.pbl`) rejeitam esses
 /// programas com erro de compilação em vez de falhar com `panic!`.
 pub fn programa_usa_excecoes(programa: &ast::Programa) -> bool {
     programa.declaracoes.iter().any(declaracao_usa_excecao)
@@ -574,7 +677,7 @@ impl GeradorCodigo {
         type_checker: &'a mut crate::type_checker::VerificadorTipos<'a>,
         nome_base: &str,
     ) -> Result<(), String> {
-        garantir_sem_excecoes(programa, "LLVM")?;
+        // LLVM IR suporta exceções via invoke/landingpad (A.3.6).
         let mut programa_lowered = programa.clone();
         normalizar_para_cada(&mut programa_lowered);
         let programa = &programa_lowered;
@@ -593,7 +696,7 @@ impl GeradorCodigo {
         type_checker: &'a crate::type_checker::VerificadorTipos<'a>,
         nome_base: &str,
     ) -> Result<String, String> {
-        garantir_sem_excecoes(programa, "CIL")?;
+        // CIL suporta exceções via regiões .try/.catch/.finally (A.3.7).
         let mut programa_lowered = programa.clone();
         normalizar_para_cada(&mut programa_lowered);
         let programa = &programa_lowered;
@@ -645,7 +748,7 @@ impl GeradorCodigo {
         type_checker: &'a crate::type_checker::VerificadorTipos,
         nome_base: &str,
     ) -> Result<(), String> {
-        garantir_sem_excecoes(programa, "bytecode")?;
+        // Bytecode próprio suporta exceções (A.3.4/A.3.5).
         let mut programa_lowered = programa.clone();
         normalizar_para_cada(&mut programa_lowered);
         let programa = &programa_lowered;
@@ -660,7 +763,7 @@ impl GeradorCodigo {
         type_checker: &'a crate::type_checker::VerificadorTipos,
         output_path: &Path,
     ) -> Result<(), String> {
-        garantir_sem_excecoes(programa, "bytecode")?;
+        // Bytecode próprio suporta exceções (A.3.4/A.3.5).
         let mut programa_lowered = programa.clone();
         normalizar_para_cada(&mut programa_lowered);
         let programa = &programa_lowered;
@@ -718,10 +821,28 @@ impl GeradorCodigo {
             for decl in &ns.declaracoes {
                 if let ast::Declaracao::DeclaracaoClasse(cl) = decl {
                     let fqn = format!("{}.{}", ns_nome, cl.nome);
+                    // Resolve a classe pai para o manifesto registrar a
+                    // hierarquia (ex.: Sistema.Erros.ErroIo → Sistema.Erros.Erro).
+                    let pai = cl
+                        .classe_pai
+                        .as_ref()
+                        .map(|p| match p {
+                            ast::Tipo::Classe(n) => n.as_str(),
+                            ast::Tipo::Aplicado { nome, .. } => nome.as_str(),
+                            _ => "",
+                        })
+                        .filter(|s| !s.is_empty())
+                        .map(|base| type_checker.resolver_nome_classe(base, ns_nome));
                     if cl.eh_estatica {
                         writeln!(manifesto, "DEFINE_STATIC_CLASS {}", fqn).ok();
                     } else {
-                        writeln!(manifesto, "DEFINE_CLASS {} NULO", fqn).ok();
+                        writeln!(
+                            manifesto,
+                            "DEFINE_CLASS {} {}",
+                            fqn,
+                            pai.unwrap_or_else(|| "NULO".to_string())
+                        )
+                        .ok();
                     }
                     for prop in &cl.propriedades {
                         writeln!(manifesto, "PROPERTY {} {} {}", fqn, prop.nome, prop.tipo).ok();
@@ -871,7 +992,6 @@ pub fn gerar_llvm_ir_para_biblioteca<'a>(
     type_checker: &'a mut crate::type_checker::VerificadorTipos<'a>,
     nome_base: &str,
 ) -> Result<(), String> {
-    garantir_sem_excecoes(programa, "LLVM")?;
     let mut programa_lowered = programa.clone();
     normalizar_para_cada(&mut programa_lowered);
     let programa = &programa_lowered;

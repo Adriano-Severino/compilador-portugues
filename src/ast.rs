@@ -20,6 +20,7 @@ pub enum Tipo {
     Aplicado { nome: String, args: Vec<Tipo> },
     Generico(String),
     Opcional(Box<Tipo>),
+    Delegado(String), // Stores FQN
     Funcao(Vec<Tipo>, Box<Tipo>),
     Inferido,
 }
@@ -48,6 +49,7 @@ impl fmt::Display for Tipo {
             }
             Tipo::Generico(s) => write!(f, "{}", s),
             Tipo::Opcional(t) => write!(f, "{}?", t),
+            Tipo::Delegado(s) => write!(f, "{}", s),
             Tipo::Funcao(params, ret) => {
                 let params_str = params
                     .iter()
@@ -125,6 +127,7 @@ pub enum Declaracao {
     DeclaracaoModulo(DeclaracaoModulo),
     DeclaracaoInterface(DeclaracaoInterface),
     DeclaracaoEnum(DeclaracaoEnum),
+    DeclaracaoDelegado(DeclaracaoDelegado),
     DeclaracaoTipo(DeclaracaoTipo),
     Importacao(Importacao),
     Exportacao(Exportacao),
@@ -159,6 +162,15 @@ pub struct AssinaturaMetodo {
 pub struct DeclaracaoEnum {
     pub nome: String,
     pub valores: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeclaracaoDelegado {
+    pub nome: String,
+    pub generic_params: Vec<String>,
+    pub parametros: Vec<Parametro>,
+    pub tipo_retorno: Tipo,
+    pub modificador: ModificadorAcesso,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -385,6 +397,7 @@ pub enum Expressao {
     AcessoIndice(Box<Expressao>, Box<Expressao>),
     ChamadaMetodo(Box<Expressao>, String, Vec<Expressao>),
     Chamada(String, Vec<Expressao>),
+    ChamadaIndireta(Box<Expressao>, Vec<Expressao>),
     StringInterpolada(Vec<PartStringInterpolada>),
     Unario(OperadorUnario, Box<Expressao>),
     Este,

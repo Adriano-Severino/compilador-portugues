@@ -208,6 +208,12 @@ impl<'a> CilGenerator<'a> {
                     _ => "Principal".to_string(),
                 };
 
+                // `Sistema.Erros.*` não existe no assembly CIL: instancia o
+                // tipo de exceção equivalente da BCL.
+                if let Some(tok) = super::tipos::cil_excecao_bcl(&class_name) {
+                    return self.emitir_newobj_excecao(tok, &class_name, args, code);
+                }
+
                 // Busca a declaração da classe para verificar construtores com parâmetros padrão
                 let class_decl_opt = self.type_checker.classes.get(&class_name)
                     .copied()
@@ -392,6 +398,34 @@ impl<'a> CilGenerator<'a> {
                     ast::Tipo::Classe(ref fqn) => self.type_checker.resolver_nome_classe(fqn, &self.namespace_path),
                     _ => "Principal".to_string(),
                 };
+
+                // Membros de `Sistema.Erros.*`: a stdlib não é emitida em CIL —
+                // o objeto em runtime é uma exceção da BCL, cujos membros têm
+                // nomes diferentes (`Mensagem`→`Message`, `Pilha`→`StackTrace`,
+                // `Codigo`→`HResult`).
+                if super::tipos::cil_excecao_bcl(&fqn_classe).is_some() {
+                    match membro.as_str() {
+                        "Mensagem" => {
+                            code.push_str(
+                                "    callvirt instance string [System.Runtime]System.Exception::get_Message()\n",
+                            );
+                            return ast::Tipo::Texto;
+                        }
+                        "Pilha" => {
+                            code.push_str(
+                                "    callvirt instance string [System.Runtime]System.Exception::get_StackTrace()\n",
+                            );
+                            return ast::Tipo::Texto;
+                        }
+                        "Codigo" if fqn_classe == "Sistema.Erros.ErroIo" => {
+                            code.push_str(
+                                "    callvirt instance int32 [System.Runtime]System.Exception::get_HResult()\n    conv.i8\n",
+                            );
+                            return ast::Tipo::Inteiro;
+                        }
+                        _ => {}
+                    }
+                }
 
                 if let Some((tipo_prop, dono)) = self.obter_tipo_propriedade_e_dono(&fqn_classe, membro) {
                     let dono_cil = sanitizar_identificador(&dono);
@@ -796,6 +830,32 @@ impl<'a> CilGenerator<'a> {
                     }
                 }
             }
+            ast::Expressao::ChamadaIndireta(alvo, args) => {
+                let alvo_tipo = self.generate_expressao(alvo, code);
+                for arg in args {
+                    let _ = self.generate_expressao(arg, code);
+                    code.push_str("    pop\n");
+                }
+                code.push_str("    pop\n");
+                let ret_tipo = match alvo_tipo {
+                    ast::Tipo::Delegado(fqn) => self
+                        .type_checker
+                        .assinatura_delegado(&fqn)
+                        .map(|(_, r)| r)
+                        .unwrap_or(ast::Tipo::Vazio),
+                    ast::Tipo::Funcao(_, r) => *r,
+                    _ => ast::Tipo::Vazio,
+                };
+                match ret_tipo {
+                    ast::Tipo::Vazio => {}
+                    ast::Tipo::Inteiro => code.push_str("    ldc.i8 0\n"),
+                    ast::Tipo::Booleano => code.push_str("    ldc.i4.0\n"),
+                    ast::Tipo::Flutuante => code.push_str("    ldc.r4 0.0\n"),
+                    ast::Tipo::Duplo => code.push_str("    ldc.r8 0.0\n"),
+                    _ => code.push_str("    ldnull\n"),
+                }
+                ret_tipo
+            }
         }
     }
 
@@ -966,6 +1026,54 @@ impl<'a> CilGenerator<'a> {
         let tipo_cil = tipo_para_cil(tipo);
         code.push_str(&format!("    box {}\n", tipo_cil));
         code.push_str("    callvirt instance string [System.Runtime]System.Object::ToString()\n");
+    }
+
+    /// Emite `newobj` para uma classe `Sistema.Erros.*` da stdlib usando o
+    /// tipo de exceção equivalente da BCL (`tok` = `[Assembly]Type`).
+    /// `ErroIo` tem a sobrecarga `(texto, inteiro)`: o código é preservado
+    /// via `Exception.HResult`. Retorna o tipo Por do Sol original para que
+    /// acessos a membros (`e.Mensagem` etc.) continuem resolvendo.
+    fn emitir_newobj_excecao(
+        &mut self,
+        tok: &str,
+        class_name: &str,
+        args: &[ast::Expressao],
+        code: &mut String,
+    ) -> ast::Tipo {
+        match args.len() {
+            0 => {
+                code.push_str(&format!("    newobj instance void {}::.ctor()\n", tok));
+            }
+            1 => {
+                let _ = self.generate_expressao(&args[0], code);
+                code.push_str(&format!(
+                    "    newobj instance void {}::.ctor(string)\n",
+                    tok
+                ));
+            }
+            2 if class_name == "Sistema.Erros.ErroIo" => {
+                let _ = self.generate_expressao(&args[0], code);
+                code.push_str(&format!(
+                    "    newobj instance void {}::.ctor(string)\n",
+                    tok
+                ));
+                code.push_str("    dup\n");
+                let _ = self.generate_expressao(&args[1], code);
+                code.push_str("    conv.i4\n");
+                code.push_str(
+                    "    callvirt instance void [System.Runtime]System.Exception::set_HResult(int32)\n",
+                );
+            }
+            _ => {
+                // Assinatura fora do mapeado: o type checker rejeita antes.
+                for arg in args {
+                    let _ = self.generate_expressao(arg, code);
+                    code.push_str("    pop\n");
+                }
+                code.push_str(&format!("    newobj instance void {}::.ctor()\n", tok));
+            }
+        }
+        ast::Tipo::Classe(class_name.to_string())
     }
 
     /* ------------------------------------------------------------------ */

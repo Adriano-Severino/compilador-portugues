@@ -109,8 +109,43 @@ Declaracao: ast::Declaracao = {
     <funcao:DeclaracaoFuncao> => ast::Declaracao::DeclaracaoFuncao(funcao),
     <classe:DeclaracaoClasse> => ast::Declaracao::DeclaracaoClasse(classe),
     <interf:DeclaracaoInterface> => ast::Declaracao::DeclaracaoInterface(interf),
+    <del:DeclaracaoDelegado> => ast::Declaracao::DeclaracaoDelegado(del),
     <en:DeclaracaoEnumeracao> => ast::Declaracao::DeclaracaoEnum(en),
     <cmd:ComandoTopLevel> => ast::Declaracao::Comando(cmd),
+};
+
+// === DELEGADOS ===
+DeclaracaoDelegado: ast::DeclaracaoDelegado = {
+    // Sem parâmetros genéricos e retorno vazio implícito
+    <macc:ModificadorAcesso?> "delegado" <nome:IdentificadorSimples> "(" <params:InnerParamList> ";" => {
+        ast::DeclaracaoDelegado {
+            nome,
+            generic_params: vec![],
+            parametros: params,
+            tipo_retorno: ast::Tipo::Vazio,
+            modificador: macc.unwrap_or(ast::ModificadorAcesso::Publico),
+        }
+    },
+    // Com parâmetros genéricos e retorno vazio implícito
+    <macc:ModificadorAcesso?> "delegado" <nome:IdentificadorSimples> <generics:GenericParamsDecl> "(" <params:InnerParamList> ";" => {
+        ast::DeclaracaoDelegado {
+            nome,
+            generic_params: generics,
+            parametros: params,
+            tipo_retorno: ast::Tipo::Vazio,
+            modificador: macc.unwrap_or(ast::ModificadorAcesso::Publico),
+        }
+    },
+    // Com tipo de retorno explícito e parâmetros genéricos opcionais
+    <macc:ModificadorAcesso?> "delegado" <ret:TipoRetornoSimples> <nome:IdentificadorSimples> <generics:GenericParamsDecl?> "(" <params:InnerParamList> ";" => {
+        ast::DeclaracaoDelegado {
+            nome,
+            generic_params: generics.unwrap_or_default(),
+            parametros: params,
+            tipo_retorno: ret,
+            modificador: macc.unwrap_or(ast::ModificadorAcesso::Publico),
+        }
+    },
 };
 
 // === ENUMERAÇÃO ===
@@ -945,6 +980,24 @@ ExpressaoPostfixa: ast::Expressao = {
     },
     <obj:ExpressaoPostfixa> "." <membro:TIdentificador> => { // Property/field access
         ast::Expressao::AcessoMembro(Box::new(obj), membro)
+    },
+    <c:ExpressaoChamadaIndireta> => c,
+};
+
+ExpressaoChamadaIndireta: ast::Expressao = {
+    <alvo:ExpressaoChamavelBase> "(" <args:InnerArgList> => {
+        ast::Expressao::ChamadaIndireta(Box::new(alvo), args)
+    },
+    <alvo:ExpressaoChamadaIndireta> "(" <args:InnerArgList> => {
+        ast::Expressao::ChamadaIndireta(Box::new(alvo), args)
+    },
+};
+
+ExpressaoChamavelBase: ast::Expressao = {
+    <nome:TIdentificador> "(" <args:InnerArgList> => ast::Expressao::Chamada(nome, args),
+    "(" <expr:Expressao> ")" => expr,
+    <obj:ExpressaoPostfixa> "." <membro:TIdentificador> "(" <args:InnerArgList> => {
+        ast::Expressao::ChamadaMetodo(Box::new(obj), membro, args)
     },
 };
 

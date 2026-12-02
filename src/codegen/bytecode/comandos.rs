@@ -8,13 +8,27 @@ impl<'a> BytecodeGenerator<'a> {
     pub(crate) fn generate_comando(&mut self, comando: &ast::Comando) {
         match comando {
             ast::Comando::DeclaracaoVar(nome, expr) => {
+                let inferred = self.type_checker.get_expr_type(
+                    expr,
+                    &self.namespace_path,
+                    self.current_class_name.as_ref(),
+                    &self.var_tipos,
+                );
+                let (norm, _) = self
+                    .type_checker
+                    .normalize_tipo_ro(&inferred, &self.namespace_path);
+                self.var_tipos.insert(nome.clone(), norm);
                 self.generate_expressao(expr);
                 self.bytecode_instructions
                     .push(format!("STORE_VAR {}", nome));
             }
-            ast::Comando::DeclaracaoVariavel(_, nome, expr) => {
+            ast::Comando::DeclaracaoVariavel(tipo, nome, expr) => {
+                let (norm_tipo, _) = self
+                    .type_checker
+                    .normalize_tipo_ro(tipo, &self.namespace_path);
+                self.var_tipos.insert(nome.clone(), norm_tipo.clone());
                 match expr {
-                    Some(e) => self.generate_expressao(e),
+                    Some(e) => self.generate_expressao_com_tipo(e, &norm_tipo),
                     None => self
                         .bytecode_instructions
                         .push("LOAD_CONST_NULL".to_string()),
@@ -24,15 +38,28 @@ impl<'a> BytecodeGenerator<'a> {
             }
             ast::Comando::Atribuicao(nome, expr) => {
                 let mut is_prop = false;
+                let mut target_tipo_opt: Option<ast::Tipo> = None;
                 if let Some(class_name) = &self.current_class_name {
                     if let Some(class_info) = self.type_checker.classes.get(class_name) {
                         // Verifica as propriedades da classe atual e das classes pai
                         let mut current_class = Some(*class_info);
                         while let Some(class_decl) = current_class {
-                            if class_decl.propriedades.iter().any(|p| p.nome == *nome)
-                                || class_decl.campos.iter().any(|f| f.nome == *nome)
-                            {
+                            if let Some(p) = class_decl.propriedades.iter().find(|p| p.nome == *nome) {
                                 is_prop = true;
+                                target_tipo_opt = Some(
+                                    self.type_checker
+                                        .normalize_tipo_ro(&p.tipo, &self.namespace_path)
+                                        .0,
+                                );
+                                break;
+                            }
+                            if let Some(f) = class_decl.campos.iter().find(|f| f.nome == *nome) {
+                                is_prop = true;
+                                target_tipo_opt = Some(
+                                    self.type_checker
+                                        .normalize_tipo_ro(&f.tipo, &self.namespace_path)
+                                        .0,
+                                );
                                 break;
                             }
                             current_class =
@@ -54,12 +81,21 @@ impl<'a> BytecodeGenerator<'a> {
                 if is_prop {
                     self.bytecode_instructions
                         .push(format!("LOAD_VAR {}", "este")); // Empilha 'este'
-                    self.generate_expressao(expr); // Empilha o valor
+                    if let Some(ref t) = target_tipo_opt {
+                        self.generate_expressao_com_tipo(expr, t);
+                    } else {
+                        self.generate_expressao(expr);
+                    }
                     self.bytecode_instructions
                         .push(format!("SET_PROPERTY {}", nome));
                     self.bytecode_instructions.push("POP".to_string()); // Remove o objeto da pilha
                 } else {
-                    self.generate_expressao(expr);
+                    let var_tipo = self.var_tipos.get(nome).cloned();
+                    if let Some(ref t) = var_tipo {
+                        self.generate_expressao_com_tipo(expr, t);
+                    } else {
+                        self.generate_expressao(expr);
+                    }
                     self.bytecode_instructions
                         .push(format!("STORE_VAR {}", nome));
                 }
@@ -193,7 +229,11 @@ impl<'a> BytecodeGenerator<'a> {
             ast::Comando::AtribuirPropriedade(objeto_expr, prop_nome, expr)
             | ast::Comando::AtribuirCampo(objeto_expr, prop_nome, expr) => {
                 self.generate_expressao(objeto_expr); // 1. Empilha o objeto
-                self.generate_expressao(expr); // 2. Empilha o valor
+                if let Some(prop_tipo) = self.resolver_tipo_membro(objeto_expr, prop_nome) {
+                    self.generate_expressao_com_tipo(expr, &prop_tipo);
+                } else {
+                    self.generate_expressao(expr); // 2. Empilha o valor
+                }
                 self.bytecode_instructions
                     .push(format!("SET_PROPERTY {}", prop_nome)); // 3. Executa a atribuição
                 self.bytecode_instructions.push("POP".to_string()); // 4. Remove o objeto da pilha
@@ -219,205 +259,31 @@ impl<'a> BytecodeGenerator<'a> {
             }
 
             ast::Comando::ChamarMetodo(objeto_expr, metodo, argumentos) => {
-                let mut is_static_call = false;
-                let mut class_fqn_opt = None;
-
-                if let ast::Expressao::Identificador(nome_classe) = &**objeto_expr {
-                    let full_class_name = self
-                        .type_checker
-                        .resolver_nome_classe(nome_classe, &self.namespace_path);
-                    if let Some(classe_info) =
-                        self.type_checker.resolved_classes.get(&full_class_name)
-                    {
-                        if classe_info.eh_estatica {
-                            is_static_call = true;
-                            class_fqn_opt = Some(full_class_name);
-                        }
-                    } else {
-                        // NOVO: Verificar se a classe está na biblioteca externa
-                        if let Some(bib) = &self.type_checker.biblioteca_externa {
-                            if let Some(LibSimbolo::Classe(lib_classe)) =
-                                bib.simbolos.get(&full_class_name)
-                            {
-                                if lib_classe.eh_estatica {
-                                    is_static_call = true;
-                                    class_fqn_opt = Some(full_class_name);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !is_static_call {
-                    // Inferir tipo sem modificar o type_checker usando apenas as informações resolvidas
-                    if let ast::Expressao::Identificador(nome_var) = &**objeto_expr {
-                        // Tentar resolver como nome de classe
-                        let full_class_name = self
-                            .type_checker
-                            .resolver_nome_classe(nome_var, &self.namespace_path);
-                        if self
-                            .type_checker
-                            .resolved_classes
-                            .contains_key(&full_class_name)
-                        {
-                            class_fqn_opt = Some(full_class_name);
-                        } else {
-                            // NOVO: Verificar se a classe está na biblioteca externa
-                            if let Some(bib) = &self.type_checker.biblioteca_externa {
-                                if bib.simbolos.contains_key(&full_class_name) {
-                                    class_fqn_opt = Some(full_class_name);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // NOVO: Consultar biblioteca externa para métodos nativos
-                // Resolver o nome completo da classe independentemente de is_static_call
-                let class_fqn = if let Some(fqn) = &class_fqn_opt {
-                    fqn.clone()
-                } else if let ast::Expressao::Identificador(nome_classe) = &**objeto_expr {
-                    self.type_checker
-                        .resolver_nome_classe(nome_classe, &self.namespace_path)
-                } else {
-                    String::new()
-                };
-
-                if !class_fqn.is_empty() {
-                    if let Some(bib) = &self.type_checker.biblioteca_externa {
-                        if let Some(LibSimbolo::Classe(lib_classe)) = bib.simbolos.get(&class_fqn) {
-                            if let Some(lib_metodo) = lib_classe.metodos.get(metodo) {
-                                if let Some(chave_nativa) = lib_metodo
-                                    .chave_nativa
-                                    .as_deref()
-                                    .filter(|c| ast::chave_nativa_valida(c))
-                                {
-                                    // É uma chamada nativa da biblioteca externa
-                                    // O modificador estático é do método, não da classe
-                                    let eh_estatica = lib_metodo.eh_estatica;
-                                    let sufixo_async = if lib_metodo.eh_assincrona { "_ASYNC" } else { "" };
-                                    if eh_estatica {
-                                        for arg in argumentos {
-                                            self.generate_expressao(arg);
-                                        }
-                                        self.bytecode_instructions.push(format!(
-                                            "CALL_STATIC_NATIVE{} {} {}",
-                                            sufixo_async,
-                                            chave_nativa,
-                                            argumentos.len()
-                                        ));
-                                    } else {
-                                        self.generate_expressao(objeto_expr);
-                                        for arg in argumentos {
-                                            self.generate_expressao(arg);
-                                        }
-                                        self.bytecode_instructions.push(format!(
-                                            "CALL_NATIVE{} {} {}",
-                                            sufixo_async,
-                                            chave_nativa,
-                                            argumentos.len()
-                                        ));
-                                    }
-                                    self.bytecode_instructions.push("POP".to_string());
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(class_fqn) = class_fqn_opt {
-                    if let Some(class_info) = self.type_checker.resolved_classes.get(&class_fqn) {
-                        if let Some(metodo_info) = class_info.methods.get(metodo) {
-                            if let Some(nativo_attr) =
-                                metodo_info.attributes.iter().find(|a| a.name == "Nativo")
-                            {
-                                let chave_nativa = nativo_attr
-                                    .arguments
-                                    .get(0)
-                                    .and_then(|e| match e {
-                                        ast::Expressao::Texto(s)
-                                            if ast::chave_nativa_valida(s) =>
-                                        {
-                                            Some(s.as_str())
-                                        }
-                                        _ => None,
-                                    });
-                                if let Some(chave_nativa) = chave_nativa {
-                                    // É uma chamada nativa
-                                    let sufixo_async = if metodo_info.eh_assincrona { "_ASYNC" } else { "" };
-                                    if is_static_call || metodo_info.eh_estatica {
-                                        for arg in argumentos {
-                                            self.generate_expressao(arg);
-                                        }
-                                        self.bytecode_instructions.push(format!(
-                                            "CALL_STATIC_NATIVE{} {} {}",
-                                            sufixo_async,
-                                            chave_nativa,
-                                            argumentos.len()
-                                        ));
-                                    } else {
-                                        self.generate_expressao(objeto_expr);
-                                        for arg in argumentos {
-                                            self.generate_expressao(arg);
-                                        }
-                                        self.bytecode_instructions.push(format!(
-                                            "CALL_NATIVE{} {} {}",
-                                            sufixo_async,
-                                            chave_nativa,
-                                            argumentos.len()
-                                        ));
-                                    }
-                                    self.bytecode_instructions.push("POP".to_string());
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Lógica original para chamadas não-nativas
-                if is_static_call {
-                    if let ast::Expressao::Identificador(nome_classe) = &**objeto_expr {
-                        let full_class_name = self
-                            .type_checker
-                            .resolver_nome_classe(nome_classe, &self.namespace_path);
-                        for arg in argumentos {
-                            self.generate_expressao(arg);
-                        }
-                        self.bytecode_instructions.push(format!(
-                            "CALL_STATIC_METHOD {} {} {}",
-                            full_class_name,
-                            metodo,
-                            argumentos.len()
-                        ));
-                        self.bytecode_instructions.push("POP".to_string());
-                        return;
-                    }
-                }
-
-                // Chamada de método de instância
-                self.generate_expressao(objeto_expr);
-                for arg in argumentos {
-                    self.generate_expressao(arg);
-                }
-                let instrucao = format!("CALL_METHOD {} {}", metodo, argumentos.len());
-                self.bytecode_instructions.push(instrucao);
+                self.generate_chamada_metodo(objeto_expr, metodo, argumentos);
                 self.bytecode_instructions.push("POP".to_string());
             }
 
             ast::Comando::Retorne(expr_opt) => {
                 if let Some(expr) = expr_opt {
-                    self.generate_expressao(expr);
+                    if let Some(ret_tipo) = self.current_return_type.clone() {
+                        self.generate_expressao_com_tipo(expr, &ret_tipo);
+                    } else {
+                        self.generate_expressao(expr);
+                    }
                 } else {
                     self.bytecode_instructions
                         .push("LOAD_CONST_NULL".to_string());
                 }
-                self.bytecode_instructions.push("RETURN".to_string());
+                // RETURN_UNWIND executa 'finalmente' pendentes antes de
+                // retornar; sem handlers ativos equivale a RETURN.
+                self.bytecode_instructions.push("RETURN_UNWIND".to_string());
             }
 
             ast::Comando::Expressao(e) => {
                 self.generate_expressao(e);
+                if matches!(e, ast::Expressao::ChamadaIndireta(..)) {
+                    self.bytecode_instructions.push("POP".to_string());
+                }
             }
 
             ast::Comando::AcessarCampo(obj, campo) => {
@@ -436,8 +302,153 @@ impl<'a> BytecodeGenerator<'a> {
                 self.generate_comando(&lowered);
             }
 
-            ast::Comando::Tente { .. } | ast::Comando::Falhe(_) => {
-                panic!("Exceções (tente/capture/finalmente/falhe) ainda não são suportadas pelo backend bytecode")
+            ast::Comando::Tente {
+                bloco,
+                captures,
+                bloco_finalmente,
+            } => {
+                // Layout emitido:
+                //   TRY_BEGIN <fim> <dispatch> <finally>
+                //   <bloco protegido>
+                //   TRY_END
+                //   JUMP <finally|fim>          ; fluxo normal
+                //   <dispatch de captures>      ; só alcançado via exceção
+                //   <bloco finally> FIM_FINALLY ; se houver
+                //   <fim>
+                let try_begin_pos = self.bytecode_instructions.len();
+                let ex_var = format!("__por_do_sol_ex_{}", try_begin_pos);
+                self.bytecode_instructions
+                    .push("TRY_BEGIN 0 0 0".to_string());
+
+                for cmd in bloco {
+                    self.generate_comando(cmd);
+                }
+
+                // Índice do TRY_END = fim exclusivo da região protegida.
+                let fim_ip = self.bytecode_instructions.len();
+                self.bytecode_instructions.push("TRY_END".to_string());
+
+                let salto_normal_pos = self.bytecode_instructions.len();
+                self.bytecode_instructions.push("JUMP 0".to_string());
+
+                let dispatch_ip = if captures.is_empty() {
+                    0
+                } else {
+                    self.bytecode_instructions.len()
+                };
+                if !captures.is_empty() {
+                    // A VM empilha a exceção uma única vez ao entrar no
+                    // dispatch; guarda-a na variável oculta usada pelos
+                    // testes de tipo, pelo binding e pelo relançamento.
+                    self.bytecode_instructions
+                        .push(format!("STORE_VAR {}", ex_var));
+                }
+                let mut patches_falha: Vec<usize> = Vec::new();
+                let mut saltos_fim: Vec<usize> = Vec::new();
+                for captura in captures {
+                    // Testes falhos do capture anterior apontam para cá.
+                    let teste_ip = self.bytecode_instructions.len();
+                    for p in patches_falha.drain(..) {
+                        self.bytecode_instructions[p] =
+                            format!("JUMP_IF_FALSE {}", teste_ip);
+                    }
+                    self.bytecode_instructions
+                        .push(format!("LOAD_VAR {}", ex_var));
+                    let tipo_op = match &captura.tipo {
+                        None => "*".to_string(),
+                        Some(ast::Tipo::Classe(n)) => self
+                            .type_checker
+                            .resolver_nome_classe(n, &self.namespace_path),
+                        Some(ast::Tipo::Aplicado { nome, .. }) => self
+                            .type_checker
+                            .resolver_nome_classe(nome, &self.namespace_path),
+                        Some(_) => "*".to_string(),
+                    };
+                    self.bytecode_instructions
+                        .push(format!("EXCEPTION_IS {}", tipo_op));
+                    patches_falha.push(self.bytecode_instructions.len());
+                    self.bytecode_instructions
+                        .push("JUMP_IF_FALSE 0".to_string());
+                    if let Some(nome) = &captura.nome {
+                        self.bytecode_instructions
+                            .push(format!("LOAD_VAR {}", ex_var));
+                        self.bytecode_instructions
+                            .push(format!("STORE_VAR {}", nome));
+                    }
+                    if let Some(filtro) = &captura.filtro {
+                        self.generate_expressao(filtro);
+                        patches_falha.push(self.bytecode_instructions.len());
+                        self.bytecode_instructions
+                            .push("JUMP_IF_FALSE 0".to_string());
+                    }
+                    // 'falhe;' dentro do corpo relança esta exceção.
+                    self.capture_stack.push(ex_var.clone());
+                    for cmd in &captura.corpo {
+                        self.generate_comando(cmd);
+                    }
+                    self.capture_stack.pop();
+                    saltos_fim.push(self.bytecode_instructions.len());
+                    self.bytecode_instructions.push("JUMP 0".to_string());
+                }
+                if !captures.is_empty() {
+                    // Nenhum capture correspondeu: relança. O unwind da
+                    // VM executa o 'finalmente' deste 'tente' se existir.
+                    let relanco_ip = self.bytecode_instructions.len();
+                    for p in patches_falha.drain(..) {
+                        self.bytecode_instructions[p] =
+                            format!("JUMP_IF_FALSE {}", relanco_ip);
+                    }
+                    self.bytecode_instructions
+                        .push(format!("LOAD_VAR {}", ex_var));
+                    self.bytecode_instructions.push("THROW".to_string());
+                }
+
+                let finally_ip = if bloco_finalmente.is_some() {
+                    self.bytecode_instructions.len()
+                } else {
+                    0
+                };
+                if let Some(finalmente) = bloco_finalmente {
+                    for cmd in finalmente {
+                        self.generate_comando(cmd);
+                    }
+                    self.bytecode_instructions
+                        .push(format!("FIM_FINALLY {}", finally_ip));
+                }
+                let fim_geral_ip = self.bytecode_instructions.len();
+                let destino_fim = if finally_ip != 0 {
+                    finally_ip
+                } else {
+                    fim_geral_ip
+                };
+
+                self.bytecode_instructions[try_begin_pos] = format!(
+                    "TRY_BEGIN {} {} {}",
+                    fim_ip, dispatch_ip, finally_ip
+                );
+                self.bytecode_instructions[salto_normal_pos] =
+                    format!("JUMP {}", destino_fim);
+                for pos in saltos_fim {
+                    self.bytecode_instructions[pos] = format!("JUMP {}", destino_fim);
+                }
+            }
+
+            ast::Comando::Falhe(expr_opt) => {
+                match expr_opt {
+                    Some(e) => self.generate_expressao(e),
+                    // 'falhe;' relança a exceção do capture mais interno.
+                    None => match self.capture_stack.last() {
+                        Some(var) => self
+                            .bytecode_instructions
+                            .push(format!("LOAD_VAR {}", var)),
+                        None => self
+                            .bytecode_instructions
+                            .push("LOAD_CONST_NULL".to_string()),
+                    },
+                }
+                // THROW embrulha texto em Excecao{tipo:"Erro"} e aceita
+                // Valor::Excecao ou objetos de classes derivadas de Erro.
+                self.bytecode_instructions.push("THROW".to_string());
             }
 
             // Para outros comandos não implementados, remova a linha de comentário e implemente se necessário

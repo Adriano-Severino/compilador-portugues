@@ -1,0 +1,66 @@
+// Delegados (A.4.1): declaração, conversão de função/método e chamada indireta.
+
+delegado Manipulador(inteiro x);
+publico delegado inteiro Transformador(inteiro x);
+
+função imprimirValor(inteiro x) {
+    imprima("valor: " + x);
+}
+
+classe Calculadora {
+    publico inteiro Base { obter; definir; }
+
+    publico Calculadora(inteiro b) {
+        este.Base = b;
+    }
+
+    publico inteiro SomarBase(inteiro x) {
+        retorne este.Base + x;
+    }
+
+    publico estática inteiro Dobrar(inteiro x) {
+        retorne x * 2;
+    }
+}
+
+classe CaixaCallback {
+    publico Manipulador AoExecutar;
+}
+
+função inteiro Aplicar(inteiro v, Transformador fn) {
+    retorne fn(v);
+}
+
+função inteiro Triplicar(inteiro x) {
+    retorne x * 3;
+}
+
+função Transformador ObterOperacao(booleano dobrar) {
+    se (dobrar) {
+        retorne Calculadora.Dobrar;
+    }
+    retorne Triplicar;
+}
+
+imprima("=== Função livre ===");
+Manipulador m1 = imprimirValor;
+Manipulador m2 = novo Manipulador(imprimirValor);
+m1(10);
+m2.Invocar(20);
+
+imprima("=== Método de instância e estático ===");
+Calculadora calc = novo Calculadora(100);
+Transformador inst = calc.SomarBase;
+Transformador est = Calculadora.Dobrar;
+imprima("inst: " + inst(25));
+imprima("est: " + est.Invocar(15));
+
+imprima("=== Parâmetro, retorno e encadeamento ===");
+imprima("aplicar: " + Aplicar(7, Triplicar));
+imprima("cadeia dobro: " + (ObterOperacao(verdadeiro))(9));
+imprima("cadeia triplo: " + (ObterOperacao(falso))(9));
+
+imprima("=== Campo de classe ===");
+CaixaCallback caixa = novo CaixaCallback();
+caixa.AoExecutar = imprimirValor;
+caixa.AoExecutar(77);

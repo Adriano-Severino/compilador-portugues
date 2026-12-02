@@ -342,12 +342,13 @@ impl<'a> LlvmGenerator<'a> {
                 // Use the base FQN for vtable (generic classes reuse base class vtable)
                 if let Some(vt_len) = self.vtables.get(&fqn).map(|v| v.len()) {
                     let vt_sym = self.vtable_global_symbol(&fqn);
+                    let arr_len = vt_len + 1;
                     // Obter ponteiro para o primeiro elemento da vtable (i8**)
                     let vt_elem0 = self.get_unique_temp_name();
                     self.body.push_str(&format!(
                         "  {0} = getelementptr inbounds [{1} x i8*], [{1} x i8*]* {2}, i32 0, i32 0\n",
                         vt_elem0,
-                        vt_len,
+                        arr_len,
                         vt_sym
                     ));
                     // Escreve vt pointer no primeiro campo da struct
@@ -409,11 +410,11 @@ impl<'a> LlvmGenerator<'a> {
                             let llvm_ty = self.map_type_to_llvm_arg(ty);
                             args_llvm.push(format!("{0} {1}", llvm_ty, reg));
                         }
-                        self.body.push_str(&format!(
-                            "  call void @\"{0}\"({1})\n",
-                            func_name,
-                            args_llvm.join(", ")
-                        ));
+                        self.call_maybe_invoke(
+                            "void",
+                            &format!("@\"{}\"", func_name),
+                            &args_llvm.join(", "),
+                        );
                     }
                 }
 
@@ -818,18 +819,14 @@ impl<'a> LlvmGenerator<'a> {
                 let args_str = arg_regs.join(", ");
                 let sanitized_func_name = fqn_func_name.replace('.', "_");
 
+                let callee = format!("@\"{}\"", sanitized_func_name);
                 if return_type == ast::Tipo::Vazio {
-                    self.body.push_str(&format!(
-                        "  call {0} @\"{1}\"({2})\n",
-                        return_type_llvm, sanitized_func_name, args_str
-                    ));
+                    self.call_maybe_invoke(&return_type_llvm, &callee, &args_str);
                     ("".to_string(), return_type)
                 } else {
-                    let result_reg = self.get_unique_temp_name();
-                    self.body.push_str(&format!(
-                        "  {0} = call {1} @\"{2}\"({3})\n",
-                        result_reg, return_type_llvm, sanitized_func_name, args_str
-                    ));
+                    let result_reg = self
+                        .call_maybe_invoke(&return_type_llvm, &callee, &args_str)
+                        .unwrap_or_default();
                     (result_reg, return_type)
                 }
             }
@@ -979,17 +976,12 @@ impl<'a> LlvmGenerator<'a> {
                         .collect();
                     let call_sig = args_vals.join(", ");
                     if return_type == ast::Tipo::Vazio {
-                        self.body.push_str(&format!(
-                            "  call {0} {1}({2})\n",
-                            return_type_llvm, fn_typed, call_sig
-                        ));
+                        self.call_maybe_invoke(&return_type_llvm, &fn_typed, &call_sig);
                         ("".to_string(), return_type)
                     } else {
-                        let result_reg = self.get_unique_temp_name();
-                        self.body.push_str(&format!(
-                            "  {0} = call {1} {2}({3})\n",
-                            result_reg, return_type_llvm, fn_typed, call_sig
-                        ));
+                        let result_reg = self
+                            .call_maybe_invoke(&return_type_llvm, &fn_typed, &call_sig)
+                            .unwrap_or_default();
                         (result_reg, return_type)
                     }
                 } else {
@@ -1006,18 +998,14 @@ impl<'a> LlvmGenerator<'a> {
                         .map(|(reg, ty)| format!("{0} {1}", self.map_type_to_llvm_arg(&ty), reg))
                         .collect();
                     let args_str = args_vals.join(", ");
+                    let callee = format!("@\"{}\"", fqn_method);
                     if return_type == ast::Tipo::Vazio {
-                        self.body.push_str(&format!(
-                            "  call void @\"{0}\"({1})\n",
-                            fqn_method, args_str
-                        ));
+                        self.call_maybe_invoke("void", &callee, &args_str);
                         ("".to_string(), return_type)
                     } else {
-                        let result_reg = self.get_unique_temp_name();
-                        self.body.push_str(&format!(
-                            "  {0} = call {1} @\"{2}\"({3})\n",
-                            result_reg, return_type_llvm, fqn_method, args_str
-                        ));
+                        let result_reg = self
+                            .call_maybe_invoke(&return_type_llvm, &callee, &args_str)
+                            .unwrap_or_default();
                         (result_reg, return_type)
                     }
                 }
@@ -1390,6 +1378,29 @@ impl<'a> LlvmGenerator<'a> {
                     }
                 }
                 (result_reg, tipo)
+            }
+            ast::Expressao::ChamadaIndireta(alvo, args) => {
+                let (_callee_reg, callee_tipo) = self.generate_expressao(alvo);
+                for arg in args {
+                    let _ = self.generate_expressao(arg);
+                }
+                let ret_tipo = match callee_tipo {
+                    ast::Tipo::Delegado(fqn) => self
+                        .type_checker
+                        .assinatura_delegado(&fqn)
+                        .map(|(_, r)| self.resolve_type(&r, &self.namespace_path))
+                        .unwrap_or(ast::Tipo::Vazio),
+                    ast::Tipo::Funcao(_, r) => self.resolve_type(&r, &self.namespace_path),
+                    _ => ast::Tipo::Vazio,
+                };
+                match ret_tipo {
+                    ast::Tipo::Vazio => ("".to_string(), ast::Tipo::Vazio),
+                    ast::Tipo::Inteiro => ("0".to_string(), ast::Tipo::Inteiro),
+                    ast::Tipo::Booleano => ("0".to_string(), ast::Tipo::Booleano),
+                    ast::Tipo::Flutuante => ("0.0".to_string(), ast::Tipo::Flutuante),
+                    ast::Tipo::Duplo => ("0.0".to_string(), ast::Tipo::Duplo),
+                    _ => ("zeroinitializer".to_string(), ret_tipo),
+                }
             }
         }
     }

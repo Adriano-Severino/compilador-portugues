@@ -21,6 +21,11 @@ pub fn get_expr_name(expr: &ast::Expressao) -> Option<String> {
     }
 }
 
+enum MembroClasseInfo {
+    CampoOuProp { tipo: ast::Tipo, eh_estatico: bool, owner_fqn: String },
+    Metodo { owner_fqn: String, eh_estatico: bool },
+}
+
 impl<'a> BytecodeGenerator<'a> {
     pub(crate) fn is_string_expr(expr: &ast::Expressao) -> bool {
         use ast::{Expressao as E, OperadorAritmetico as OA};
@@ -29,6 +34,263 @@ impl<'a> BytecodeGenerator<'a> {
             E::Aritmetica(OA::Soma, l, r) => Self::is_string_expr(l) || Self::is_string_expr(r),
             _ => false,
         }
+    }
+
+    pub(crate) fn eh_tipo_delegado(&self, tipo: &ast::Tipo) -> bool {
+        let (norm, _) = self
+            .type_checker
+            .normalize_tipo_ro(tipo, &self.namespace_path);
+        matches!(norm, ast::Tipo::Delegado(_) | ast::Tipo::Funcao(_, _))
+    }
+
+    fn buscar_membro_em_hierarquia(&self, class_fqn: &str, membro: &str) -> Option<MembroClasseInfo> {
+        let mut curr_fqn = Some(class_fqn.to_string());
+        let mut visited = 0;
+        while let Some(fqn) = curr_fqn {
+            visited += 1;
+            if visited > 64 {
+                break;
+            }
+            let Some(class_decl) = self.type_checker.classes.get(&fqn).copied() else {
+                break;
+            };
+            if let Some(p) = class_decl.propriedades.iter().find(|p| p.nome == membro) {
+                let (norm, _) = self
+                    .type_checker
+                    .normalize_tipo_ro(&p.tipo, &self.namespace_path);
+                return Some(MembroClasseInfo::CampoOuProp {
+                    tipo: norm,
+                    eh_estatico: p.eh_estatica,
+                    owner_fqn: fqn,
+                });
+            }
+            if let Some(f) = class_decl.campos.iter().find(|f| f.nome == membro) {
+                let (norm, _) = self
+                    .type_checker
+                    .normalize_tipo_ro(&f.tipo, &self.namespace_path);
+                return Some(MembroClasseInfo::CampoOuProp {
+                    tipo: norm,
+                    eh_estatico: f.eh_estatica,
+                    owner_fqn: fqn,
+                });
+            }
+            if let Some(m) = class_decl.metodos.iter().find(|m| m.nome == membro) {
+                return Some(MembroClasseInfo::Metodo {
+                    owner_fqn: fqn,
+                    eh_estatico: m.eh_estatica,
+                });
+            }
+            curr_fqn = class_decl.classe_pai.as_ref().and_then(|parent_tipo| {
+                let base = match parent_tipo {
+                    ast::Tipo::Classe(n) => n.as_str(),
+                    ast::Tipo::Aplicado { nome, .. } => nome.as_str(),
+                    _ => return None,
+                };
+                Some(
+                    self.type_checker
+                        .resolver_nome_classe(base, &self.namespace_path),
+                )
+            });
+        }
+        None
+    }
+
+    pub(crate) fn resolver_tipo_membro(
+        &self,
+        obj_expr: &ast::Expressao,
+        membro: &str,
+    ) -> Option<ast::Tipo> {
+        let obj_tipo = self.type_checker.get_expr_type(
+            obj_expr,
+            &self.namespace_path,
+            self.current_class_name.as_ref(),
+            &self.var_tipos,
+        );
+        let (norm_obj, _) = self
+            .type_checker
+            .normalize_tipo_ro(&obj_tipo, &self.namespace_path);
+        let class_name = match norm_obj {
+            ast::Tipo::Classe(n) => n,
+            ast::Tipo::Aplicado { nome, .. } => nome,
+            _ => return None,
+        };
+        let fqn = self
+            .type_checker
+            .resolver_nome_classe(&class_name, &self.namespace_path);
+        match self.buscar_membro_em_hierarquia(&fqn, membro) {
+            Some(MembroClasseInfo::CampoOuProp { tipo, .. }) => Some(tipo),
+            _ => None,
+        }
+    }
+
+    fn buscar_declaracao_funcao_em_lista(
+        &self,
+        decls: &'a [ast::Declaracao],
+        ns_atual: &str,
+        func_fqn: &str,
+    ) -> Option<&'a ast::DeclaracaoFuncao> {
+        for decl in decls {
+            match decl {
+                ast::Declaracao::DeclaracaoFuncao(f) => {
+                    let fqn = if ns_atual.is_empty() {
+                        f.nome.clone()
+                    } else {
+                        format!("{}.{}", ns_atual, f.nome)
+                    };
+                    if fqn == func_fqn || (ns_atual.is_empty() && f.nome == func_fqn) {
+                        return Some(f);
+                    }
+                }
+                ast::Declaracao::DeclaracaoNamespace(ns) => {
+                    let sub_ns = if ns_atual.is_empty() {
+                        ns.nome.clone()
+                    } else {
+                        format!("{}.{}", ns_atual, ns.nome)
+                    };
+                    if let Some(f) =
+                        self.buscar_declaracao_funcao_em_lista(&ns.declaracoes, &sub_ns, func_fqn)
+                    {
+                        return Some(f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn buscar_declaracao_funcao(&self, func_fqn: &str) -> Option<&'a ast::DeclaracaoFuncao> {
+        if let Some(f) =
+            self.buscar_declaracao_funcao_em_lista(&self.root_programa.declaracoes, "", func_fqn)
+        {
+            return Some(f);
+        }
+        for ns in &self.root_programa.namespaces {
+            if let Some(f) = self.buscar_declaracao_funcao_em_lista(
+                &ns.declaracoes,
+                &ns.nome,
+                func_fqn,
+            ) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn assinatura_parametros_chamada(&self, tipo: &ast::Tipo) -> Option<Vec<ast::Tipo>> {
+        let (norm, _) = self
+            .type_checker
+            .normalize_tipo_ro(tipo, &self.namespace_path);
+        match norm {
+            ast::Tipo::Delegado(fqn) => self
+                .type_checker
+                .assinatura_delegado(&fqn)
+                .map(|(ps, _)| ps),
+            ast::Tipo::Funcao(ps, _) => Some(ps),
+            _ => None,
+        }
+    }
+
+    fn emit_args_com_assinatura(
+        &mut self,
+        argumentos: &[ast::Expressao],
+        param_tipos: Option<&[ast::Tipo]>,
+    ) {
+        for (i, arg) in argumentos.iter().enumerate() {
+            if let Some(pt) = param_tipos.and_then(|ps| ps.get(i)) {
+                self.generate_expressao_com_tipo(arg, pt);
+            } else {
+                self.generate_expressao(arg);
+            }
+        }
+    }
+
+    pub(crate) fn generate_expressao_com_tipo(
+        &mut self,
+        expr: &ast::Expressao,
+        expected_tipo: &ast::Tipo,
+    ) {
+        if self.eh_tipo_delegado(expected_tipo) {
+            match expr {
+                ast::Expressao::Identificador(nome) => {
+                    let is_local = self.var_tipos.contains_key(nome)
+                        || self
+                            .current_params
+                            .as_ref()
+                            .is_some_and(|p| p.contains(nome));
+                    if !is_local {
+                        if let Some(class_fqn) = self.current_class_name.clone() {
+                            if let Some(MembroClasseInfo::Metodo {
+                                owner_fqn,
+                                eh_estatico,
+                            }) = self.buscar_membro_em_hierarquia(&class_fqn, nome)
+                            {
+                                if eh_estatico {
+                                    self.bytecode_instructions.push(format!(
+                                        "MAKE_STATIC_DELEGATE {} {}",
+                                        owner_fqn, nome
+                                    ));
+                                } else {
+                                    self.bytecode_instructions
+                                        .push("LOAD_VAR este".to_string());
+                                    self.bytecode_instructions
+                                        .push(format!("MAKE_INSTANCE_DELEGATE {}", nome));
+                                }
+                                return;
+                            }
+                        }
+                        let func_fqn = self
+                            .type_checker
+                            .resolver_nome_funcao(nome, &self.namespace_path);
+                        if self.buscar_declaracao_funcao(&func_fqn).is_some() {
+                            let is_campo = self
+                                .current_class_name
+                                .as_ref()
+                                .and_then(|c| self.buscar_membro_em_hierarquia(c, nome))
+                                .is_some();
+                            if !is_campo {
+                                self.bytecode_instructions
+                                    .push(format!("MAKE_FUNC_DELEGATE {}", func_fqn));
+                                return;
+                            }
+                        }
+                    }
+                }
+                ast::Expressao::AcessoMembro(obj_expr, membro) => {
+                    if let ast::Expressao::Identificador(cls_name) = &**obj_expr {
+                        let is_local = self.var_tipos.contains_key(cls_name)
+                            || self
+                                .current_params
+                                .as_ref()
+                                .is_some_and(|p| p.contains(cls_name));
+                        if !is_local {
+                            let cls_fqn = self
+                                .type_checker
+                                .resolver_nome_classe(cls_name, &self.namespace_path);
+                            if let Some(MembroClasseInfo::Metodo {
+                                owner_fqn,
+                                eh_estatico: true,
+                            }) = self.buscar_membro_em_hierarquia(&cls_fqn, membro)
+                            {
+                                self.bytecode_instructions.push(format!(
+                                    "MAKE_STATIC_DELEGATE {} {}",
+                                    owner_fqn, membro
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    if self.resolver_tipo_membro(obj_expr, membro).is_none() {
+                        self.generate_expressao(obj_expr);
+                        self.bytecode_instructions
+                            .push(format!("MAKE_INSTANCE_DELEGATE {}", membro));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.generate_expressao(expr);
     }
 
     pub(crate) fn generate_expressao(&mut self, expr: &ast::Expressao) {
@@ -150,8 +412,21 @@ impl<'a> BytecodeGenerator<'a> {
                 }
             }
 
-            // Expressão para criar um novo objeto
+            // Expressão para criar um novo objeto ou delegado
             ast::Expressao::NovoObjeto(tipo, argumentos) => {
+                let (norm_tipo, _) = self
+                    .type_checker
+                    .normalize_tipo_ro(tipo, &self.namespace_path);
+                if let ast::Tipo::Delegado(_) = norm_tipo {
+                    if let Some(arg0) = argumentos.first() {
+                        self.generate_expressao_com_tipo(arg0, &norm_tipo);
+                    } else {
+                        self.bytecode_instructions
+                            .push("LOAD_CONST_NULL".to_string());
+                    }
+                    return;
+                }
+
                 let classe_nome = match tipo {
                     ast::Tipo::Classe(n) => n.clone(),
                     ast::Tipo::Aplicado { nome, .. } => nome.clone(),
@@ -176,10 +451,10 @@ impl<'a> BytecodeGenerator<'a> {
                         let mut arg_idx = 0;
                         for param in &constructor.parametros {
                             if let Some(arg_expr) = argumentos.get(arg_idx) {
-                                self.generate_expressao(arg_expr);
+                                self.generate_expressao_com_tipo(arg_expr, &param.tipo);
                                 arg_idx += 1;
                             } else if let Some(default_val_expr) = &param.valor_padrao {
-                                self.generate_expressao(default_val_expr);
+                                self.generate_expressao_com_tipo(default_val_expr, &param.tipo);
                             } else {
                                 self.bytecode_instructions
                                     .push("LOAD_CONST_NULL".to_string());
@@ -307,12 +582,52 @@ impl<'a> BytecodeGenerator<'a> {
             }
 
             ast::Expressao::Chamada(nome_funcao, argumentos) => {
-                for arg in argumentos {
-                    self.generate_expressao(arg);
+                if let Some(var_t) = self.var_tipos.get(nome_funcao).cloned() {
+                    if self.eh_tipo_delegado(&var_t) {
+                        let param_tipos = self.assinatura_parametros_chamada(&var_t);
+                        self.bytecode_instructions
+                            .push(format!("LOAD_VAR {}", nome_funcao));
+                        self.emit_args_com_assinatura(argumentos, param_tipos.as_deref());
+                        self.bytecode_instructions
+                            .push(format!("CALL_DELEGATE {}", argumentos.len()));
+                        return;
+                    }
                 }
+                if let Some(class_fqn) = self.current_class_name.clone() {
+                    if let Some(MembroClasseInfo::CampoOuProp {
+                        tipo,
+                        eh_estatico,
+                        owner_fqn,
+                    }) = self.buscar_membro_em_hierarquia(&class_fqn, nome_funcao)
+                    {
+                        if self.eh_tipo_delegado(&tipo) {
+                            let param_tipos = self.assinatura_parametros_chamada(&tipo);
+                            if eh_estatico {
+                                self.bytecode_instructions.push(format!(
+                                    "GET_STATIC_PROPERTY {} {}",
+                                    owner_fqn, nome_funcao
+                                ));
+                            } else {
+                                self.bytecode_instructions
+                                    .push("LOAD_VAR este".to_string());
+                                self.bytecode_instructions
+                                    .push(format!("GET_PROPERTY {}", nome_funcao));
+                            }
+                            self.emit_args_com_assinatura(argumentos, param_tipos.as_deref());
+                            self.bytecode_instructions
+                                .push(format!("CALL_DELEGATE {}", argumentos.len()));
+                            return;
+                        }
+                    }
+                }
+
                 let nome_completo = self
                     .type_checker
                     .resolver_nome_funcao(nome_funcao, &self.namespace_path);
+                let param_tipos: Option<Vec<ast::Tipo>> = self
+                    .buscar_declaracao_funcao(&nome_completo)
+                    .map(|f| f.parametros.iter().map(|p| p.tipo.clone()).collect());
+                self.emit_args_com_assinatura(argumentos, param_tipos.as_deref());
 
                 if nome_completo == "LerArquivoAssíncrono"
                     || nome_completo == "EscreverArquivoAssíncrono"
@@ -331,16 +646,103 @@ impl<'a> BytecodeGenerator<'a> {
                 }
             }
 
+            ast::Expressao::ChamadaIndireta(callee_expr, argumentos) => {
+                let callee_tipo = self.type_checker.get_expr_type(
+                    callee_expr,
+                    &self.namespace_path,
+                    self.current_class_name.as_ref(),
+                    &self.var_tipos,
+                );
+                let param_tipos = self.assinatura_parametros_chamada(&callee_tipo);
+                self.generate_expressao(callee_expr);
+                self.emit_args_com_assinatura(argumentos, param_tipos.as_deref());
+                self.bytecode_instructions
+                    .push(format!("CALL_DELEGATE {}", argumentos.len()));
+            }
+
             ast::Expressao::Aguarde(expr) => {
                 self.generate_expressao(expr);
                 self.bytecode_instructions.push("AWAIT".to_string());
             }
 
             ast::Expressao::ChamadaMetodo(objeto_expr, nome_metodo, argumentos) => {
-                let mut is_static_call = false;
-                let mut class_fqn_opt = None;
+                self.generate_chamada_metodo(objeto_expr, nome_metodo, argumentos);
+            }
 
-                if let ast::Expressao::Identificador(nome_classe) = &**objeto_expr {
+            // Para outras expressões não implementadas, remova a linha de comentário e implemente se necessário
+            _ => { /* Fazer nada ou adicionar tratamento para outras expressões */ }
+        }
+    }
+
+    pub(crate) fn generate_chamada_metodo(
+        &mut self,
+        objeto_expr: &ast::Expressao,
+        nome_metodo: &str,
+        argumentos: &[ast::Expressao],
+    ) {
+        let obj_tipo = self.type_checker.get_expr_type(
+            objeto_expr,
+            &self.namespace_path,
+            self.current_class_name.as_ref(),
+            &self.var_tipos,
+        );
+        if self.eh_tipo_delegado(&obj_tipo) && nome_metodo == "Invocar" {
+            let param_tipos = self.assinatura_parametros_chamada(&obj_tipo);
+            self.generate_expressao(objeto_expr);
+            self.emit_args_com_assinatura(argumentos, param_tipos.as_deref());
+            self.bytecode_instructions
+                .push(format!("CALL_DELEGATE {}", argumentos.len()));
+            return;
+        }
+
+        if let ast::Expressao::Identificador(cls_name) = objeto_expr {
+            let is_local = self.var_tipos.contains_key(cls_name)
+                || self
+                    .current_params
+                    .as_ref()
+                    .is_some_and(|p| p.contains(cls_name));
+            if !is_local {
+                let cls_fqn = self
+                    .type_checker
+                    .resolver_nome_classe(cls_name, &self.namespace_path);
+                if let Some(MembroClasseInfo::CampoOuProp {
+                    tipo,
+                    eh_estatico: true,
+                    owner_fqn,
+                }) = self.buscar_membro_em_hierarquia(&cls_fqn, nome_metodo)
+                {
+                    if self.eh_tipo_delegado(&tipo) {
+                        let param_tipos = self.assinatura_parametros_chamada(&tipo);
+                        self.bytecode_instructions.push(format!(
+                            "GET_STATIC_PROPERTY {} {}",
+                            owner_fqn, nome_metodo
+                        ));
+                        self.emit_args_com_assinatura(argumentos, param_tipos.as_deref());
+                        self.bytecode_instructions
+                            .push(format!("CALL_DELEGATE {}", argumentos.len()));
+                        return;
+                    }
+                }
+            }
+        }
+
+        if let Some(prop_tipo) = self.resolver_tipo_membro(objeto_expr, nome_metodo) {
+            if self.eh_tipo_delegado(&prop_tipo) {
+                let param_tipos = self.assinatura_parametros_chamada(&prop_tipo);
+                self.generate_expressao(objeto_expr);
+                self.bytecode_instructions
+                    .push(format!("GET_PROPERTY {}", nome_metodo));
+                self.emit_args_com_assinatura(argumentos, param_tipos.as_deref());
+                self.bytecode_instructions
+                    .push(format!("CALL_DELEGATE {}", argumentos.len()));
+                return;
+            }
+        }
+
+        let mut is_static_call = false;
+        let mut class_fqn_opt = None;
+
+        if let ast::Expressao::Identificador(nome_classe) = objeto_expr {
                     let full_class_name = self
                         .type_checker
                         .resolver_nome_classe(nome_classe, &self.namespace_path);
@@ -368,7 +770,7 @@ impl<'a> BytecodeGenerator<'a> {
 
                 if !is_static_call {
                     // Inferir tipo sem modificar o type_checker usando apenas as informações resolvidas
-                    if let ast::Expressao::Identificador(nome_var) = &**objeto_expr {
+                    if let ast::Expressao::Identificador(nome_var) = objeto_expr {
                         // Tentar resolver como nome de classe
                         let full_class_name = self
                             .type_checker
@@ -393,7 +795,7 @@ impl<'a> BytecodeGenerator<'a> {
                 // NOVO: Consultar biblioteca externa para métodos nativos
                 let class_fqn = if let Some(fqn) = &class_fqn_opt {
                     fqn.clone()
-                } else if let ast::Expressao::Identificador(nome_classe) = &**objeto_expr {
+                } else if let ast::Expressao::Identificador(nome_classe) = objeto_expr {
                     self.type_checker
                         .resolver_nome_classe(nome_classe, &self.namespace_path)
                 } else {
@@ -442,8 +844,8 @@ impl<'a> BytecodeGenerator<'a> {
                     }
                 }
 
-                if let Some(class_fqn) = class_fqn_opt {
-                    if let Some(class_info) = self.type_checker.resolved_classes.get(&class_fqn) {
+                if let Some(ref class_fqn) = class_fqn_opt {
+                    if let Some(class_info) = self.type_checker.resolved_classes.get(class_fqn) {
                         if let Some(metodo_info) = class_info.methods.get(nome_metodo) {
                             if let Some(nativo_attr) =
                                 metodo_info.attributes.iter().find(|a| a.name == "Nativo")
@@ -492,14 +894,47 @@ impl<'a> BytecodeGenerator<'a> {
                 }
 
                 // Lógica original para chamadas não-nativas
+                let target_class_fqn: Option<String> = class_fqn_opt.clone().or_else(|| {
+                    let (norm_obj, _) = self
+                        .type_checker
+                        .normalize_tipo_ro(&obj_tipo, &self.namespace_path);
+                    match norm_obj {
+                        ast::Tipo::Classe(n) | ast::Tipo::Aplicado { nome: n, .. } => Some(
+                            self.type_checker
+                                .resolver_nome_classe(&n, &self.namespace_path),
+                        ),
+                        _ => None,
+                    }
+                });
+                let method_param_tipos: Option<Vec<ast::Tipo>> = target_class_fqn.and_then(|fqn| {
+                    let mut curr = Some(fqn);
+                    let mut depth = 0;
+                    while let Some(c_fqn) = curr {
+                        depth += 1;
+                        if depth > 64 {
+                            break;
+                        }
+                        let c = self.type_checker.classes.get(&c_fqn).copied()?;
+                        if let Some(m) = c.metodos.iter().find(|m| m.nome == nome_metodo) {
+                            return Some(m.parametros.iter().map(|p| p.tipo.clone()).collect());
+                        }
+                        curr = c.classe_pai.as_ref().and_then(|p| match p {
+                            ast::Tipo::Classe(n) | ast::Tipo::Aplicado { nome: n, .. } => Some(
+                                self.type_checker
+                                    .resolver_nome_classe(n, &self.namespace_path),
+                            ),
+                            _ => None,
+                        });
+                    }
+                    None
+                });
+
                 if is_static_call {
-                    if let ast::Expressao::Identificador(nome_classe) = &**objeto_expr {
+                    if let ast::Expressao::Identificador(nome_classe) = objeto_expr {
                         let full_class_name = self
                             .type_checker
                             .resolver_nome_classe(nome_classe, &self.namespace_path);
-                        for arg in argumentos {
-                            self.generate_expressao(arg);
-                        }
+                        self.emit_args_com_assinatura(argumentos, method_param_tipos.as_deref());
                         self.bytecode_instructions.push(format!(
                             "CALL_STATIC_METHOD {} {} {}",
                             full_class_name,
@@ -512,15 +947,8 @@ impl<'a> BytecodeGenerator<'a> {
 
                 // Chamada de método de instância
                 self.generate_expressao(objeto_expr);
-                for arg in argumentos {
-                    self.generate_expressao(arg);
-                }
+                self.emit_args_com_assinatura(argumentos, method_param_tipos.as_deref());
                 let instrucao = format!("CALL_METHOD {} {}", nome_metodo, argumentos.len());
                 self.bytecode_instructions.push(instrucao);
-            }
-
-            // Para outras expressões não implementadas, remova a linha de comentário e implemente se necessário
-            _ => { /* Fazer nada ou adicionar tratamento para outras expressões */ }
-        }
     }
 }

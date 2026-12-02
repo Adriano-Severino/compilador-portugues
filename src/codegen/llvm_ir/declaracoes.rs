@@ -93,18 +93,30 @@ impl<'a> LlvmGenerator<'a> {
             ));
         }
 
+        let usa_eh = Self::comandos_usam_excecao(&metodo.corpo);
+        let personality = if usa_eh {
+            " personality ptr @__gxx_personality_seh0"
+        } else {
+            ""
+        };
+
         let mut old_body = self.body.clone();
         let old_vars = self.variables.clone();
         self.body = String::new();
         self.variables.clear();
+        self.begin_function_eh(tipo_retorno_resolvido.clone(), tipo_retorno_llvm.clone());
 
         self.body.push_str(&format!(
-            "define {0} @\"{1}\"({2}) {{ \n",
+            "define {0} @\"{1}\"({2}){3} {{ \n",
             tipo_retorno_llvm,
             nome_metodo,
-            params_llvm.join(", ")
+            params_llvm.join(", "),
+            personality
         ));
         self.body.push_str("entry:\n");
+        if usa_eh {
+            self.ensure_eh_allocas();
+        }
 
         let self_ptr_reg = "%var.self".to_string();
         self.body.push_str(&format!(
@@ -204,18 +216,30 @@ impl<'a> LlvmGenerator<'a> {
             ));
         }
 
+        let usa_eh = Self::comandos_usam_excecao(&construtor.corpo);
+        let personality = if usa_eh {
+            " personality ptr @__gxx_personality_seh0"
+        } else {
+            ""
+        };
+
         let mut old_body = self.body.clone();
         let old_vars = self.variables.clone();
         self.body = String::new();
         self.variables.clear();
+        self.begin_function_eh(ast::Tipo::Vazio, "void".to_string());
 
         self.body.push_str(&format!(
-            "define {0} @\"{1}\"({2}) {{ \n",
+            "define {0} @\"{1}\"({2}){3} {{ \n",
             tipo_retorno_llvm,
             nome_ctor,
-            params_llvm.join(", ")
+            params_llvm.join(", "),
+            personality
         ));
         self.body.push_str("entry:\n");
+        if usa_eh {
+            self.ensure_eh_allocas();
+        }
 
         // Aloca e armazena self
         let self_ptr_reg = "%var.self".to_string();
@@ -335,18 +359,30 @@ impl<'a> LlvmGenerator<'a> {
             ));
         }
 
+        let usa_eh = Self::comandos_usam_excecao(&construtor.corpo);
+        let personality = if usa_eh {
+            " personality ptr @__gxx_personality_seh0"
+        } else {
+            ""
+        };
+
         let mut old_body = self.body.clone();
         let old_vars = self.variables.clone();
         self.body = String::new();
         self.variables.clear();
+        self.begin_function_eh(ast::Tipo::Vazio, "void".to_string());
 
         self.body.push_str(&format!(
-            "define {0} @\"{1}\"({2}) {{ \n",
+            "define {0} @\"{1}\"({2}){3} {{ \n",
             tipo_retorno_llvm,
             nome_ctor,
-            params_llvm.join(", ")
+            params_llvm.join(", "),
+            personality
         ));
         self.body.push_str("entry:\n");
+        if usa_eh {
+            self.ensure_eh_allocas();
+        }
 
         // Aloca e armazena self
         let self_ptr_reg = "%var.self".to_string();
@@ -451,11 +487,11 @@ impl<'a> LlvmGenerator<'a> {
                             let llvm_ty = self.map_type_to_llvm_arg(ty);
                             args_llvm.push(format!("{0} {1}", llvm_ty, reg));
                         }
-                        self.body.push_str(&format!(
-                            "  call void @\"{0}\"({1})\n",
-                            func_name,
-                            args_llvm.join(", ")
-                        ));
+                        self.call_maybe_invoke(
+                            "void",
+                            &format!("@\"{}\"", func_name),
+                            &args_llvm.join(", "),
+                        );
                     }
                 }
             }
@@ -500,18 +536,30 @@ impl<'a> LlvmGenerator<'a> {
             ));
         }
 
+        let usa_eh = Self::comandos_usam_excecao(&func.corpo);
+        let personality = if usa_eh {
+            " personality ptr @__gxx_personality_seh0"
+        } else {
+            ""
+        };
+
         let mut old_body = self.body.clone();
         let old_vars = self.variables.clone();
         self.body = String::new();
         self.variables.clear();
+        self.begin_function_eh(tipo_retorno_resolvido.clone(), tipo_retorno_llvm.clone());
 
         self.body.push_str(&format!(
-            "define {0} @\"{1}\"({2}) {{ \n",
+            "define {0} @\"{1}\"({2}){3} {{ \n",
             tipo_retorno_llvm,
             nome_funcao,
-            params_llvm.join(", ")
+            params_llvm.join(", "),
+            personality
         ));
         self.body.push_str("entry:\n");
+        if usa_eh {
+            self.ensure_eh_allocas();
+        }
 
         self.setup_parameters(&func.parametros);
 
@@ -539,7 +587,7 @@ impl<'a> LlvmGenerator<'a> {
     }
 
     pub(crate) fn generate_metodo(&mut self, metodo: &'a ast::MetodoClasse) {
-        let classe_nome = self.classe_atual.as_ref().unwrap();
+        let classe_nome = self.classe_atual.as_ref().unwrap().clone();
         let namespace = classe_nome.rsplit_once('.').map_or("", |(ns, _)| ns);
         let nome_metodo = format!("{0}::{1}", classe_nome, metodo.nome).replace('.', "_");
 
@@ -563,18 +611,30 @@ impl<'a> LlvmGenerator<'a> {
             ));
         }
 
+        let usa_eh = Self::comandos_usam_excecao(&metodo.corpo);
+        let personality = if usa_eh {
+            " personality ptr @__gxx_personality_seh0"
+        } else {
+            ""
+        };
+
         let mut old_body = self.body.clone();
         let old_vars = self.variables.clone();
         self.body = String::new();
         self.variables.clear();
+        self.begin_function_eh(tipo_retorno_resolvido.clone(), tipo_retorno_llvm.clone());
 
         self.body.push_str(&format!(
-            "define {0} @\"{1}\"({2}) {{ \n",
+            "define {0} @\"{1}\"({2}){3} {{ \n",
             tipo_retorno_llvm,
             nome_metodo,
-            params_llvm.join(", ")
+            params_llvm.join(", "),
+            personality
         ));
         self.body.push_str("entry:\n");
+        if usa_eh {
+            self.ensure_eh_allocas();
+        }
 
         let self_ptr_reg = "%var.self".to_string();
         self.body.push_str(&format!(

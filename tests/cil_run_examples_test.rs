@@ -86,7 +86,6 @@ fn run_exemplos_cil_end_to_end() {
             // Exemplos que usam a biblioteca externa do sistema (sistema-padrao) requerem pipeline de stdlib
             continue;
         }
-
         eprintln!("[cil-e2e] Compilando e executando: {}", pr_rel);
 
         // programa_principal precisa de biblioteca.pr também

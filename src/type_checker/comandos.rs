@@ -19,8 +19,13 @@ impl<'a> VerificadorTipos<'a> {
                 let (tipo_resolvido, mut errs) = self.normalize_tipo_ro(tipo, namespace_atual);
                 self.erros.append(&mut errs);
                 if let Some(e) = expr {
-                    let tipo_expr =
-                        self.inferir_tipo_expressao(e, namespace_atual, classe_atual, escopo_vars);
+                    let tipo_expr = self.verificar_expressao_com_tipo_esperado(
+                        e,
+                        &tipo_resolvido,
+                        namespace_atual,
+                        classe_atual,
+                        escopo_vars,
+                    );
                     if tipo_expr != Tipo::Inferido
                         && !self.tipos_compativeis_atribuicao(&tipo_resolvido, &tipo_expr)
                     {
@@ -97,9 +102,12 @@ impl<'a> VerificadorTipos<'a> {
                             }
                         }
 
-                        if let Some(p_tipo) = prop_tipo {
-                            let val_tipo = self.inferir_tipo_expressao(
+                        if let Some(p_tipo_bruto) = prop_tipo {
+                            let ns_classe = self.get_namespace_from_full_name(&nome_classe);
+                            let (p_tipo, _) = self.normalize_tipo_ro(&p_tipo_bruto, &ns_classe);
+                            let val_tipo = self.verificar_expressao_com_tipo_esperado(
                                 val_expr,
+                                &p_tipo,
                                 namespace_atual,
                                 classe_atual,
                                 escopo_vars,
@@ -213,7 +221,29 @@ impl<'a> VerificadorTipos<'a> {
             }
             Comando::Retorne(expr) => {
                 if let Some(e) = expr {
-                    self.inferir_tipo_expressao(e, namespace_atual, classe_atual, escopo_vars);
+                    if let Some(ret_esp) = self.retorno_atual.clone() {
+                        let t_ret = self.verificar_expressao_com_tipo_esperado(
+                            e,
+                            &ret_esp,
+                            namespace_atual,
+                            classe_atual,
+                            escopo_vars,
+                        );
+                        if t_ret != Tipo::Inferido
+                            && ret_esp != Tipo::Vazio
+                            && !self.tipos_compativeis_atribuicao(&ret_esp, &t_ret)
+                        {
+                            self.erros.push(ErroCompilador::novo(
+                                TipoErro::Semântico,
+                                format!(
+                                    "Tipo de retorno incompatível: esperado {}, recebido {}.",
+                                    ret_esp, t_ret
+                                ),
+                            ));
+                        }
+                    } else {
+                        self.inferir_tipo_expressao(e, namespace_atual, classe_atual, escopo_vars);
+                    }
                 }
             }
             Comando::Se(cond, corpo, senao) => {
@@ -316,11 +346,16 @@ impl<'a> VerificadorTipos<'a> {
                         }
                     }
                 }
-                let tipo_expr =
-                    self.inferir_tipo_expressao(expr, namespace_atual, classe_atual, escopo_vars);
-                if let Some(tipo_var) = escopo_vars.get(nome) {
+                if let Some(tipo_var) = escopo_vars.get(nome).cloned() {
+                    let tipo_expr = self.verificar_expressao_com_tipo_esperado(
+                        expr,
+                        &tipo_var,
+                        namespace_atual,
+                        classe_atual,
+                        escopo_vars,
+                    );
                     if tipo_expr != Tipo::Inferido
-                        && !self.tipos_compativeis_atribuicao(tipo_var, &tipo_expr)
+                        && !self.tipos_compativeis_atribuicao(&tipo_var, &tipo_expr)
                     {
                         self.erros.push(ErroCompilador::novo(
                             TipoErro::Semântico,
@@ -330,6 +365,12 @@ impl<'a> VerificadorTipos<'a> {
                         )));
                     }
                 } else {
+                    let _ = self.inferir_tipo_expressao(
+                        expr,
+                        namespace_atual,
+                        classe_atual,
+                        escopo_vars,
+                    );
                     self.erros.push(ErroCompilador::novo(
                         TipoErro::Semântico,
                         format!("Variável \"{}\" não declarada.", nome),

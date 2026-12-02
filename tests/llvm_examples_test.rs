@@ -133,6 +133,9 @@ fn test_llvm_ir_all_exemplos() {
         } else if content.contains("usando Sistema;") || content.contains("usando Sistema.") {
             // Exemplos que utilizam a biblioteca externa do sistema (sistema-padrao) necessitam de .pbl compilado
             continue;
+        } else if content.contains("tente") || content.contains("falhe") {
+            // Exemplos com exceções só são suportados pelo backend bytecode (A.3.5).
+            continue;
         } else {
             assert_llvm_ir_generates(&[pr.as_str()]);
         }

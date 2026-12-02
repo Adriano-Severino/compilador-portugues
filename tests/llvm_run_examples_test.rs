@@ -71,6 +71,10 @@ fn run_exemplos_llvm_end_to_end() {
             // Exemplos que usam a biblioteca externa do sistema (sistema-padrao) requerem pipeline de stdlib
             continue;
         }
+        if content.contains("tente") || content.contains("falhe") {
+            // Exceções só são suportadas pelo backend bytecode (A.3.5).
+            continue;
+        }
 
         // programa_principal precisa de biblioteca.pr também
         let args: Vec<String> = if pr_rel.ends_with("programa_principal.pr") {

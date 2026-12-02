@@ -40,6 +40,18 @@ pub(crate) enum Valor {
         status: TaskStatus,
         result: Option<Box<Valor>>,
     },
+    /// Exceção embutida criada por `falhe "texto"` (atalho para `Erro`).
+    /// Instâncias de classes `Erro`/derivadas são lançadas como `Objeto`.
+    Excecao { tipo: String, mensagem: String },
+    /// Referência invocável de delegado (função livre, método estático ou método ligado a instância).
+    Delegado {
+        nome_funcao: String,
+        classe: Option<String>,
+        alvo: Option<Box<Valor>>,
+    },
+    /// Sentinela interna: o frame terminou porque uma exceção capturável
+    /// está sendo propagada (nunca deve chegar ao usuário).
+    ExcecaoPendente,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +121,25 @@ impl fmt::Display for Valor {
                 Some(val) => write!(f, "Task<{}>: {:?} = {}", id, status, val),
                 None => write!(f, "Task<{}>: {:?}", id, status),
             },
+            Valor::Excecao { tipo, mensagem } => {
+                if mensagem.is_empty() {
+                    write!(f, "{}", tipo)
+                } else {
+                    write!(f, "{}: {}", tipo, mensagem)
+                }
+            }
+            Valor::Delegado {
+                nome_funcao,
+                classe,
+                ..
+            } => {
+                if let Some(cls) = classe {
+                    write!(f, "Delegado<{}.{}>", cls, nome_funcao)
+                } else {
+                    write!(f, "Delegado<{}>", nome_funcao)
+                }
+            }
+            Valor::ExcecaoPendente => write!(f, "<exceção em propagação>"),
         }
     }
 }
@@ -129,6 +160,28 @@ impl PartialEq for Valor {
                 // Compara os ponteiros dos `Rc` para verificar se são a mesma instância.
                 Rc::ptr_eq(a, b)
             }
+            (
+                Valor::Excecao {
+                    tipo: t1,
+                    mensagem: m1,
+                },
+                Valor::Excecao {
+                    tipo: t2,
+                    mensagem: m2,
+                },
+            ) => t1 == t2 && m1 == m2,
+            (
+                Valor::Delegado {
+                    nome_funcao: n1,
+                    classe: c1,
+                    alvo: a1,
+                },
+                Valor::Delegado {
+                    nome_funcao: n2,
+                    classe: c2,
+                    alvo: a2,
+                },
+            ) => n1 == n2 && c1 == c2 && a1 == a2,
             _ => false, // Tipos diferentes não são iguais.
         }
     }
@@ -161,6 +214,18 @@ pub(crate) struct VM {
     pub(crate) tasks: Arc<Mutex<HashMap<usize, Task>>>,
     // Call stack para debugging
     pub(crate) call_stack: Vec<StackFrame>,
+    // Regiões `tente` ativas neste frame de execução.
+    pub(crate) handlers: Vec<HandlerFrame>,
+    // Pendências de `finally` por id de `tente`.
+    pub(crate) pendentes: std::collections::HashMap<usize, Pendente>,
+    // Exceção lançada que nenhum handler deste frame capturou.
+    // Preenchido quando run() termina por exceção; a VM mãe decide
+    // capturar ou propagar.
+    pub(crate) excecao_pendente: Option<Valor>,
+    // Exceção propagada de uma VM filha que ainda não passou pelo
+    // unwind deste frame. O laço principal consome este campo no topo
+    // da próxima iteração e tenta capturá-la nos handlers locais.
+    pub(crate) excecao_para_lancar: Option<Valor>,
 }
 
 // Estrutura para representar uma task assíncrona.
@@ -169,6 +234,43 @@ pub(crate) struct VM {
 pub(crate) struct Task {
     pub(crate) status: TaskStatus,
     pub(crate) result: Option<Box<Valor>>,
+}
+
+// Fase de um região `tente` ativa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaseHandler {
+    /// Executando o corpo do `tente`: exceções aqui são capturáveis.
+    Protegido,
+    /// Executando dispatch/corpos de `capture`: exceções aqui NÃO são
+    /// capturadas por este `tente`, mas o `finally` ainda deve rodar.
+    Captura,
+}
+
+// Região `tente` ativa registrada por TRY_BEGIN.
+#[derive(Clone, Debug)]
+pub(crate) struct HandlerFrame {
+    pub(crate) id: usize,
+    /// IP da primeira instrução protegida.
+    pub(crate) inicio: usize,
+    /// IP do TRY_END (fim exclusivo da região protegida).
+    pub(crate) fim: usize,
+    /// IP do dispatch de captures (0 = sem captures).
+    pub(crate) dispatch: usize,
+    /// IP do bloco finally (0 = sem finally).
+    pub(crate) finally_ip: usize,
+    /// Tamanho da pilha no momento do TRY_BEGIN (para unwind).
+    pub(crate) pilha_len: usize,
+    pub(crate) fase: FaseHandler,
+}
+
+// Pendência associada a um `finally`: o que fazer após executá-lo.
+#[derive(Clone, Debug)]
+pub(crate) enum Pendente {
+    /// Um `retorne` foi interceptado: após o finally, continuar o unwind
+    /// de retorno (outros finallys externos) ou retornar de fato.
+    Retorno(Valor),
+    /// Uma exceção não capturada deve propagar após o finally.
+    Excecao(Valor),
 }
 
 // Frame de chamada para stack trace

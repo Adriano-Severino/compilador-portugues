@@ -130,6 +130,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Erro ao executar código de inicialização: {}", e);
         return Err(e.into());
     }
+    if let Some(exc) = vm.excecao_pendente.take() {
+        eprintln!("❌ Exceção não capturada na inicialização: {}", exc);
+        return Err(format!("Exceção não capturada: {}", exc).into());
+    }
 
     // Fase 4: Encontrar e executar a função especificada ou 'Principal'
     let func_to_run = if let Some(func_name) = function_to_execute {
@@ -167,12 +171,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             task_counter: vm.task_counter.clone(),
             tasks: vm.tasks.clone(),
             call_stack: Vec::new(),
+            handlers: Vec::new(),
+            pendentes: std::collections::HashMap::new(),
+            excecao_pendente: None,
+            excecao_para_lancar: None,
         };
 
         if let Err(e) = main_vm.run().await {
             eprintln!("❌ Erro na execução da função {}: {}", nome_funcao, e);
             return Err(e.into());
         }
+        if let Some(exc) = main_vm.excecao_pendente.take() {
+            eprintln!("❌ Exceção não capturada: {}", exc);
+            return Err(format!("Exceção não capturada: {}", exc).into());
+        }
+    }
+
+    if let Some(exc) = vm.excecao_pendente.take() {
+        eprintln!("❌ Exceção não capturada: {}", exc);
+        return Err(format!("Exceção não capturada: {}", exc).into());
     }
 
     Ok(())

@@ -21,6 +21,22 @@ pub struct CilGenerator<'a> {
     pub(crate) params: Vec<(String, ast::Tipo)>,
     pub(crate) eh_metodo_estatico: bool,
     pub(crate) generic_params_atuais: Vec<String>,
+    /// Pilha de índices de locais que guardam a exceção do `capture`
+    /// mais interno (usada por `falhe;` para relançar).
+    pub(crate) eh_capture_stack: Vec<usize>,
+    /// Profundidade de blocos `finalmente` sendo gerados. `retorne`
+    /// dentro de `finally` é inválido em IL.
+    pub(crate) eh_em_finalmente: usize,
+    /// Profundidade de regiões protegidas (`.try` corpo e handlers `catch`)
+    /// sendo geradas. `ret` é inválido dentro delas — `retorne` vira
+    /// retorno pendente via `leave` para o epílogo do método.
+    pub(crate) eh_dentro_regiao: usize,
+    /// Tipo de retorno do método atual (para o slot de retorno pendente).
+    pub(crate) eh_metodo_retorno: ast::Tipo,
+    /// Label do epílogo de retorno pendente (criado sob demanda).
+    pub(crate) eh_ret_label: Option<String>,
+    /// Índice do local que guarda o valor de retorno pendente.
+    pub(crate) eh_pendret_idx: Option<usize>,
 }
 
 impl<'a> CilGenerator<'a> {
@@ -40,6 +56,12 @@ impl<'a> CilGenerator<'a> {
             params: Vec::new(),
             eh_metodo_estatico: true,
             generic_params_atuais: Vec::new(),
+            eh_capture_stack: Vec::new(),
+            eh_em_finalmente: 0,
+            eh_dentro_regiao: 0,
+            eh_metodo_retorno: ast::Tipo::Vazio,
+            eh_ret_label: None,
+            eh_pendret_idx: None,
         }
     }
 
@@ -181,6 +203,7 @@ impl<'a> CilGenerator<'a> {
         if !main_body.trim_end().ends_with("ret") {
             main_body.push_str("    ret\n");
         }
+        self.emitir_epilogo_retorno_pendente(&mut main_body);
 
         code.push_str("  .method public hidebysig static void Main() cil managed\n  {\n");
         code.push_str("    .entrypoint\n");
@@ -212,6 +235,11 @@ impl<'a> CilGenerator<'a> {
         let tipo_retorno = func.tipo_retorno.as_ref()
             .map(|t| tipos::tipo_para_cil(&self.resolver_tipo(t)))
             .unwrap_or_else(|| "void".to_string());
+        self.eh_metodo_retorno = func
+            .tipo_retorno
+            .as_ref()
+            .map(|t| self.resolver_tipo(t))
+            .unwrap_or(ast::Tipo::Vazio);
 
         let mut params_cil = Vec::new();
         for param in &func.parametros {
@@ -230,6 +258,7 @@ impl<'a> CilGenerator<'a> {
         if !body_code.trim_end().ends_with("ret") {
             body_code.push_str("    ret\n");
         }
+        self.emitir_epilogo_retorno_pendente(&mut body_code);
 
         code.push_str(&format!(
             "  .method {} hidebysig static {} {}({}) cil managed\n  {{\n    .maxstack 64\n",
@@ -254,6 +283,12 @@ impl<'a> CilGenerator<'a> {
         self.local_vars.clear();
         self.params.clear();
         self.eh_metodo_estatico = eh_estatico;
+        self.eh_capture_stack.clear();
+        self.eh_em_finalmente = 0;
+        self.eh_dentro_regiao = 0;
+        self.eh_metodo_retorno = ast::Tipo::Vazio;
+        self.eh_ret_label = None;
+        self.eh_pendret_idx = None;
     }
 
     pub(crate) fn resolver_nome_tipo(&self, nome: &str) -> String {
@@ -323,7 +358,10 @@ impl<'a> CilGenerator<'a> {
 
     pub(crate) fn registrar_var_local(&mut self, nome: &str, tipo: ast::Tipo) -> usize {
         let tipo = self.resolver_tipo(&tipo);
-        if let Some(pos) = self.local_vars.iter().position(|(n, _)| n == nome) {
+        // `rposition` mantém consistência com `obter_var_local`: o binding
+        // mais recente vence quando há entradas duplicadas (captures de
+        // exceção com o mesmo nome em `tente` irmãos).
+        if let Some(pos) = self.local_vars.iter().rposition(|(n, _)| n == nome) {
             self.local_vars[pos].1 = tipo;
             pos
         } else {
@@ -334,7 +372,9 @@ impl<'a> CilGenerator<'a> {
     }
 
     pub(crate) fn obter_var_local(&self, nome: &str) -> Option<(usize, ast::Tipo)> {
-        self.local_vars.iter().position(|(n, _)| n == nome).map(|idx| (idx, self.local_vars[idx].1.clone()))
+        // `rposition`: o binding mais recente vence (ex.: `capture (ErroDivisao e)`
+        // seguido de `capture (Erro e)` em `tente` irmão — cada um tem slot próprio).
+        self.local_vars.iter().rposition(|(n, _)| n == nome).map(|idx| (idx, self.local_vars[idx].1.clone()))
     }
 
     pub(crate) fn registrar_parametro(&mut self, nome: &str, tipo: ast::Tipo) {
@@ -465,6 +505,20 @@ impl<'a> CilGenerator<'a> {
             code.push_str(&format!("    ldarg.s {}\n", idx));
         } else {
             code.push_str(&format!("    ldarg {}\n", idx));
+        }
+    }
+
+    /// Emite o epílogo de retorno pendente de exceções: se algum `retorne`
+    /// ocorreu dentro de região protegida (`.try`/`catch`), ele fez `leave`
+    /// para `eh_ret_label` com o valor guardado em `eh_pendret_idx`. O label
+    /// fica depois do `ret` normal, então o fluxo normal nunca o alcança.
+    pub(crate) fn emitir_epilogo_retorno_pendente(&mut self, code: &mut String) {
+        if let Some(lbl) = self.eh_ret_label.clone() {
+            code.push_str(&format!("{}:\n", lbl));
+            if let Some(idx) = self.eh_pendret_idx {
+                self.emit_ldloc(code, idx);
+            }
+            code.push_str("    ret\n");
         }
     }
 

@@ -41,6 +41,12 @@ impl<'a> LlvmGenerator<'a> {
         if self.lib_classe_by_fqn(&fqn).is_some() {
             return Some(fqn);
         }
+        // Uma classe definida no programa tem precedência sobre a stdlib:
+        // sem este guarda, o fallback por nome simples abaixo confundiria
+        // `Erro` local com `Sistema.Erros.Erro`.
+        if self.type_checker.classes.contains_key(&fqn) {
+            return None;
+        }
         // Fallback: casa por nome simples ou sufixo de FQN. O último caso
         // cobre FQNs resolvidos erroneamente pelo type checker (ex.:
         // "Sistema.Colecoes.Data" quando a classe real é "Sistema.Data.Data").
@@ -281,7 +287,26 @@ impl<'a> LlvmGenerator<'a> {
                     .iter()
                     .find(|c| c.nome == membro_nome)
                     .map(|c| c.tipo.clone())
-            })?;
+            });
+        let Some(tipo_str) = tipo_str else {
+            // Membros herdados de Sistema.Erros.Erro (Mensagem/Pilha em
+            // ErroIo etc.) não constam no manifesto da subclasse; o
+            // runtime resolve pelo nome do membro.
+            if fqn.starts_with("Sistema.Erros.")
+                && matches!(membro_nome, "Mensagem" | "Pilha" | "Codigo")
+            {
+                let ret = if membro_nome == "Codigo" {
+                    ast::Tipo::Inteiro
+                } else {
+                    ast::Tipo::Texto
+                };
+                let simples = fqn.rsplit('.').next().unwrap_or(&fqn);
+                let chave = format!("{}::{}", simples, membro_nome);
+                let values = vec![(obj_reg.to_string(), ast::Tipo::Objeto)];
+                return Some(self.emit_native_call(&chave, &values, &ret));
+            }
+            return None;
+        };
         let ret = self.stdlib_tipo_from_str(&tipo_str, &fqn, &recv_args);
         let simples = fqn.rsplit('.').next().unwrap_or(&fqn);
         let chave = format!("{}::{}", simples, membro_nome);
@@ -557,6 +582,10 @@ impl<'a> LlvmGenerator<'a> {
             "  call void @porsol_native_call(%porsol.value* {}, i8* {}, i32 {}, {}* {})\n",
             outv, key, n_args, arr_ty, arr
         ));
+
+        // Nativos que falham registram uma exceção pendente no runtime;
+        // dentro de `tente` ela é lançada aqui, antes de usar o resultado.
+        self.emit_pending_exception_check();
 
         (self.unwrap_porsol(&outv, ret_tipo), ret_tipo.clone())
     }

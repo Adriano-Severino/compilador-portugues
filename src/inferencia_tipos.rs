@@ -165,6 +165,13 @@ impl InferenciaTipos {
                 }
             }
 
+            Expressao::ChamadaIndireta(alvo, _argumentos) => {
+                match self.inferir_tipo(alvo)? {
+                    Tipo::Funcao(_, ret) => Ok(*ret),
+                    _ => Ok(Tipo::Objeto),
+                }
+            }
+
             Expressao::StringInterpolada(_) => Ok(Tipo::Texto),
 
             Expressao::Este => {
@@ -484,6 +491,7 @@ impl InferenciaTipos {
             Tipo::Vazio => "vazio".to_string(),
             Tipo::Objeto => "objeto".to_string(),
             Tipo::Enum(nome) => format!("enum {}", nome),
+            Tipo::Delegado(nome) => format!("delegado {}", nome),
             Tipo::Classe(nome) => nome.clone(),
             Tipo::Lista(t) => format!("lista<{}>", self.tipo_para_string(t)),
             Tipo::Funcao(params, ret) => {

@@ -1,0 +1,46 @@
+// Exceções da biblioteca padrão: Sistema.Erros.* lançadas por nativos
+// da stdlib (I/O, JSON) e capturadas por tipo com herança.
+
+usando Sistema.Erros;
+usando Sistema.IO;
+usando Sistema.Texto;
+
+imprima("=== ErroIo: arquivo inexistente ===");
+tente {
+    var conteudo = Arquivo.LerTexto("arquivo_que_nao_existe_xyz.pr");
+    imprima("não chega aqui: " + conteudo);
+} capture (ErroIo e) {
+    imprima("capturado ErroIo, código " + e.Codigo);
+    imprima("mensagem: " + e.Mensagem);
+} capture (Erro e) {
+    imprima("capturado Erro genérico: " + e.Mensagem);
+}
+
+imprima("=== ErroIo capturado como Erro (base) ===");
+tente {
+    Diretorio.ObterArquivos("diretorio_inexistente_xyz");
+    imprima("não chega aqui");
+} capture (Erro e) {
+    imprima("Erro genérico pegou: " + e.Mensagem);
+}
+
+imprima("=== ErroFormato: JSON inválido ===");
+tente {
+    var obj = Json.Desserializar("{json quebrado");
+    imprima("não chega aqui");
+} capture (ErroFormato e) {
+    imprima("capturado ErroFormato");
+} capture (Erro e) {
+    imprima("capturado Erro: " + e.Mensagem);
+}
+
+imprima("=== falhe novo ErroArgumento ===");
+tente {
+    falhe novo ErroArgumento("argumento inválido");
+} capture (ErroArgumento e) {
+    imprima("capturado ErroArgumento: " + e.Mensagem);
+} capture (Erro e) {
+    imprima("capturado Erro: " + e.Mensagem);
+}
+
+imprima("=== Fim ===");

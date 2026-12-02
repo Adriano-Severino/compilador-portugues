@@ -203,14 +203,17 @@ impl<'a> LlvmGenerator<'a> {
                 self.body.push_str(&format!("{0}:\n", end_label));
             }
             ast::Comando::Retorne(expr) => {
-                if let Some(e) = expr {
-                    let (reg, tipo) = self.generate_expressao(e);
-                    let llvm_type = self.map_type_to_llvm_arg(&tipo);
-                    self.body
-                        .push_str(&format!("  ret {0} {1}\n", llvm_type, reg));
-                } else {
-                    self.body.push_str("  ret void\n");
-                }
+                self.generate_retorne(expr);
+            }
+            ast::Comando::Tente {
+                bloco,
+                captures,
+                bloco_finalmente,
+            } => {
+                self.generate_tente(bloco, captures, bloco_finalmente);
+            }
+            ast::Comando::Falhe(expr) => {
+                self.generate_falhe(expr);
             }
             ast::Comando::AtribuirPropriedade(obj_expr, prop_nome, val_expr) => {
                 // Suporte a membro estático: objeto pode ser identificador de classe

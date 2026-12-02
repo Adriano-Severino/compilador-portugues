@@ -265,7 +265,7 @@ impl<'a> VerificadorTipos<'a> {
                                     membro_nome, fqn
                                 )));
                             }
-                            return prop.tipo.clone();
+                            return self.normalize_tipo_ro(&prop.tipo, &self.get_namespace_from_full_name(&fqn)).0;
                         }
                         if let Some(field) =
                             class_info.fields.iter().find(|f| f.nome == *membro_nome)
@@ -292,7 +292,7 @@ impl<'a> VerificadorTipos<'a> {
                                     membro_nome, fqn
                                 )));
                             }
-                            return field.tipo.clone();
+                            return self.normalize_tipo_ro(&field.tipo, &self.get_namespace_from_full_name(&fqn)).0;
                         }
                     }
                 }
@@ -421,8 +421,44 @@ impl<'a> VerificadorTipos<'a> {
                 let (t_norm, mut errs) = self.normalize_tipo_ro(t, namespace_atual);
                 self.erros.append(&mut errs);
 
+                if let Tipo::Delegado(nome_del) = &t_norm {
+                    if args.len() != 1 {
+                        for arg in args {
+                            self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+                        }
+                        self.erros.push(ErroCompilador::novo(
+                            TipoErro::Semântico,
+                            format!(
+                                "O construtor do delegado '{}' exige exatamente 1 argumento (função ou método); recebidos {}.",
+                                nome_del,
+                                args.len()
+                            ),
+                        ));
+                    } else {
+                        let t_arg = self.verificar_expressao_com_tipo_esperado(
+                            &args[0],
+                            &t_norm,
+                            namespace_atual,
+                            classe_atual,
+                            escopo_vars,
+                        );
+                        if t_arg != Tipo::Inferido
+                            && !self.tipos_compativeis_atribuicao(&t_norm, &t_arg)
+                        {
+                            self.erros.push(ErroCompilador::novo(
+                                TipoErro::Semântico,
+                                format!(
+                                    "Alvo incompatível para o delegado '{}': recebido {}.",
+                                    nome_del, t_arg
+                                ),
+                            ));
+                        }
+                    }
+                    return t_norm;
+                }
+
                 if let Tipo::Classe(nome_classe) = &t_norm {
-                    if let Some(classe_decl) = self.classes.get(nome_classe) {
+                    if let Some(classe_decl) = self.classes.get(nome_classe).copied() {
                         if classe_decl.eh_abstrata {
                             self.erros.push(ErroCompilador::novo(
                                 TipoErro::Semântico,
@@ -472,6 +508,33 @@ impl<'a> VerificadorTipos<'a> {
                                     nome_classe
                                 )));
                             }
+
+                            let ns_cls = self.get_namespace_from_full_name(nome_classe);
+                            let param_tipos: Vec<Tipo> = construtor
+                                .parametros
+                                .iter()
+                                .map(|p| self.normalize_tipo_ro(&p.tipo, &ns_cls).0)
+                                .collect();
+                            for (arg, p_tipo) in args.iter().zip(param_tipos.iter()) {
+                                let t_arg = self.verificar_expressao_com_tipo_esperado(
+                                    arg,
+                                    p_tipo,
+                                    namespace_atual,
+                                    classe_atual,
+                                    escopo_vars,
+                                );
+                                if t_arg != Tipo::Inferido
+                                    && !self.tipos_compativeis_atribuicao(p_tipo, &t_arg)
+                                {
+                                    self.erros.push(ErroCompilador::novo(
+                                        TipoErro::Semântico,
+                                        format!(
+                                            "Argumento incompatível no construtor de '{}': esperado {}, recebido {}.",
+                                            nome_classe, p_tipo, t_arg
+                                        ),
+                                    ));
+                                }
+                            }
                         } else {
                             self.erros.push(ErroCompilador::novo(
                                 TipoErro::Semântico,
@@ -509,25 +572,319 @@ impl<'a> VerificadorTipos<'a> {
             }
             Expressao::Comparacao(_, _, _) => Tipo::Booleano,
             Expressao::Logica(_, _, _) => Tipo::Booleano,
-            Expressao::ChamadaMetodo(obj_expr, metodo_nome, _args) => {
+            Expressao::Chamada(nome, args) => {
+                // 1) Variável local ou parâmetro (ex.: chamada de delegado `d(10)`)
+                let var_ou_membro = escopo_vars.get(nome).cloned().or_else(|| {
+                    classe_atual.and_then(|c| {
+                        let ns_c = self.get_namespace_from_full_name(c);
+                        self.resolved_classes.get(c).and_then(|ci| {
+                            ci.properties
+                                .iter()
+                                .find(|p| p.nome == *nome)
+                                .map(|p| self.normalize_tipo_ro(&p.tipo, &ns_c).0)
+                                .or_else(|| {
+                                    ci.fields
+                                        .iter()
+                                        .find(|f| f.nome == *nome)
+                                        .map(|f| self.normalize_tipo_ro(&f.tipo, &ns_c).0)
+                                })
+                        })
+                    })
+                });
+
+                if let Some(tipo_var) = var_ou_membro {
+                    match tipo_var {
+                        Tipo::Delegado(fqn_del) => {
+                            if let Some((params_del, ret_del)) = self.assinatura_delegado(&fqn_del) {
+                                self.validar_argumentos_chamada(
+                                    nome,
+                                    &params_del,
+                                    args,
+                                    namespace_atual,
+                                    classe_atual,
+                                    escopo_vars,
+                                );
+                                return ret_del;
+                            }
+                            return Tipo::Inferido;
+                        }
+                        Tipo::Funcao(params_fn, ret_fn) => {
+                            self.validar_argumentos_chamada(
+                                nome,
+                                &params_fn,
+                                args,
+                                namespace_atual,
+                                classe_atual,
+                                escopo_vars,
+                            );
+                            return *ret_fn;
+                        }
+                        Tipo::Inferido => {
+                            for arg in args {
+                                self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+                            }
+                            return Tipo::Inferido;
+                        }
+                        outro => {
+                            for arg in args {
+                                self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+                            }
+                            self.erros.push(ErroCompilador::novo(
+                                TipoErro::Semântico,
+                                format!(
+                                    "'{}' possui tipo {} e não pode ser chamado como função ou delegado.",
+                                    nome, outro
+                                ),
+                            ));
+                            return Tipo::Inferido;
+                        }
+                    }
+                }
+
+                // 2) Método da própria classe sendo chamado sem `este.`
+                if let Some(c_fqn) = classe_atual {
+                    if let Some(metodo) = self
+                        .resolved_classes
+                        .get(c_fqn)
+                        .and_then(|ci| ci.methods.get(nome).copied())
+                    {
+                        let ns_c = self.get_namespace_from_full_name(c_fqn);
+                        let param_tipos: Vec<Tipo> = metodo
+                            .parametros
+                            .iter()
+                            .map(|p| self.normalize_tipo_ro(&p.tipo, &ns_c).0)
+                            .collect();
+                        let min_args = metodo
+                            .parametros
+                            .iter()
+                            .filter(|p| p.valor_padrao.is_none())
+                            .count();
+                        self.validar_chamada_com_opcionais(
+                            nome,
+                            &param_tipos,
+                            min_args,
+                            args,
+                            namespace_atual,
+                            classe_atual,
+                            escopo_vars,
+                        );
+                        return metodo
+                            .tipo_retorno
+                            .as_ref()
+                            .map(|r| self.normalize_tipo_ro(r, &ns_c).0)
+                            .unwrap_or(Tipo::Vazio);
+                    }
+                }
+
+                // 3) Função livre no namespace / global
+                let fqn_fn = self.resolver_nome_funcao(nome, namespace_atual);
+                if let Some(Declaracao::DeclaracaoFuncao(func)) =
+                    self.simbolos_namespaces.get(&fqn_fn).copied()
+                {
+                    let ns_f = self.get_namespace_from_full_name(&fqn_fn);
+                    let param_tipos: Vec<Tipo> = func
+                        .parametros
+                        .iter()
+                        .map(|p| self.normalize_tipo_ro(&p.tipo, &ns_f).0)
+                        .collect();
+                    let min_args = func
+                        .parametros
+                        .iter()
+                        .filter(|p| p.valor_padrao.is_none())
+                        .count();
+                    self.validar_chamada_com_opcionais(
+                        nome,
+                        &param_tipos,
+                        min_args,
+                        args,
+                        namespace_atual,
+                        classe_atual,
+                        escopo_vars,
+                    );
+                    return func
+                        .tipo_retorno
+                        .as_ref()
+                        .map(|r| self.normalize_tipo_ro(r, &ns_f).0)
+                        .unwrap_or(Tipo::Vazio);
+                }
+
+                for arg in args {
+                    self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+                }
+                if nome == "tamanho" {
+                    Tipo::Inteiro
+                } else {
+                    Tipo::Inferido
+                }
+            }
+            Expressao::ChamadaIndireta(alvo_expr, args) => {
+                let alvo_tipo = self.inferir_tipo_expressao(
+                    alvo_expr,
+                    namespace_atual,
+                    classe_atual,
+                    escopo_vars,
+                );
+                match alvo_tipo {
+                    Tipo::Delegado(fqn_del) => {
+                        if let Some((params_del, ret_del)) = self.assinatura_delegado(&fqn_del) {
+                            self.validar_argumentos_chamada(
+                                &fqn_del,
+                                &params_del,
+                                args,
+                                namespace_atual,
+                                classe_atual,
+                                escopo_vars,
+                            );
+                            return ret_del;
+                        }
+                        Tipo::Inferido
+                    }
+                    Tipo::Funcao(params_fn, ret_fn) => {
+                        self.validar_argumentos_chamada(
+                            "função",
+                            &params_fn,
+                            args,
+                            namespace_atual,
+                            classe_atual,
+                            escopo_vars,
+                        );
+                        *ret_fn
+                    }
+                    Tipo::Inferido => {
+                        for arg in args {
+                            self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+                        }
+                        Tipo::Inferido
+                    }
+                    outro => {
+                        for arg in args {
+                            self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+                        }
+                        self.erros.push(ErroCompilador::novo(
+                            TipoErro::Semântico,
+                            format!(
+                                "Expressão do tipo {} não é chamável (esperado delegado ou função).",
+                                outro
+                            ),
+                        ));
+                        Tipo::Inferido
+                    }
+                }
+            }
+            Expressao::ChamadaMetodo(obj_expr, metodo_nome, args) => {
                 let obj_tipo = self.inferir_tipo_expressao(
                     obj_expr,
                     namespace_atual,
                     classe_atual,
                     escopo_vars,
                 );
+                if let Tipo::Delegado(fqn_del) = &obj_tipo {
+                    if metodo_nome == "Invocar" {
+                        if let Some((params_del, ret_del)) = self.assinatura_delegado(fqn_del) {
+                            self.validar_argumentos_chamada(
+                                &format!("{}.Invocar", fqn_del),
+                                &params_del,
+                                args,
+                                namespace_atual,
+                                classe_atual,
+                                escopo_vars,
+                            );
+                            return ret_del;
+                        }
+                        return Tipo::Inferido;
+                    }
+                    for arg in args {
+                        self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+                    }
+                    self.erros.push(ErroCompilador::novo(
+                        TipoErro::Semântico,
+                        format!(
+                            "Tipo delegado '{}' não possui método '{}'. Use invocação direta ou '.Invocar(...)'.",
+                            fqn_del, metodo_nome
+                        ),
+                    ));
+                    return Tipo::Inferido;
+                }
+                if let Tipo::Funcao(params_fn, ret_fn) = &obj_tipo {
+                    if metodo_nome == "Invocar" {
+                        self.validar_argumentos_chamada(
+                            "Invocar",
+                            params_fn,
+                            args,
+                            namespace_atual,
+                            classe_atual,
+                            escopo_vars,
+                        );
+                        return (**ret_fn).clone();
+                    }
+                }
                 if let Tipo::Classe(nome_classe) = obj_tipo {
                     // NOVO: Consultar biblioteca externa primeiro
-                    if let Some(bib) = &self.biblioteca_externa {
-                        if let Some(LibSimbolo::Classe(lib_classe)) = bib.simbolos.get(&nome_classe)
-                        {
-                            if let Some(metodo) = lib_classe.metodos.get(metodo_nome) {
-                                return string_para_tipo(&metodo.tipo_retorno);
+                    let lib_ret_tipo = self
+                        .biblioteca_externa
+                        .as_ref()
+                        .and_then(|bib| bib.simbolos.get(&nome_classe))
+                        .and_then(|s| match s {
+                            LibSimbolo::Classe(lib_classe) => lib_classe.metodos.get(metodo_nome),
+                            _ => None,
+                        })
+                        .map(|m| string_para_tipo(&m.tipo_retorno));
+                    if let Some(ret_tipo) = lib_ret_tipo {
+                        for arg in args {
+                            self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+                        }
+                        return ret_tipo;
+                    }
+                    if let Some(class_info) = self.resolved_classes.get(&nome_classe).cloned() {
+                        // Campo ou propriedade do tipo delegado chamado via `obj.campo(args)`
+                        let ns_cls = self.get_namespace_from_full_name(&nome_classe);
+                        let membro_delegado = class_info
+                            .properties
+                            .iter()
+                            .find(|p| p.nome == *metodo_nome)
+                            .map(|p| (p.modificador.clone(), self.normalize_tipo_ro(&p.tipo, &ns_cls).0))
+                            .or_else(|| {
+                                class_info
+                                    .fields
+                                    .iter()
+                                    .find(|f| f.nome == *metodo_nome)
+                                    .map(|f| (f.modificador.clone(), self.normalize_tipo_ro(&f.tipo, &ns_cls).0))
+                            });
+
+                        if let Some((modif, tipo_membro)) = membro_delegado {
+                            if let Tipo::Delegado(fqn_del) = tipo_membro {
+                                let is_private = modif == ModificadorAcesso::Privado;
+                                let is_protected = modif == ModificadorAcesso::Protegido;
+                                let inside_same = classe_atual.map_or(false, |c| c == &nome_classe);
+                                let inside_sub = classe_atual
+                                    .map_or(false, |c| self.is_subclass_of(c, &nome_classe));
+                                if (is_private && !inside_same)
+                                    || (is_protected && !inside_same && !inside_sub)
+                                {
+                                    self.erros.push(ErroCompilador::novo(
+                                        TipoErro::Semântico,
+                                        format!(
+                                            "O membro '{}' de '{}' é inacessível devido ao seu nível de proteção.",
+                                            metodo_nome, nome_classe
+                                        ),
+                                    ));
+                                }
+                                if let Some((params_del, ret_del)) = self.assinatura_delegado(&fqn_del) {
+                                    self.validar_argumentos_chamada(
+                                        metodo_nome,
+                                        &params_del,
+                                        args,
+                                        namespace_atual,
+                                        classe_atual,
+                                        escopo_vars,
+                                    );
+                                    return ret_del;
+                                }
+                                return Tipo::Inferido;
                             }
                         }
-                    }
-                    if let Some(class_info) = self.resolved_classes.get(&nome_classe) {
-                        if let Some(metodo) = class_info.methods.get(metodo_nome) {
+
+                        if let Some(metodo) = class_info.methods.get(metodo_nome).copied() {
                             let mut is_static_access = false;
                             if let Expressao::Identificador(nome_id) = obj_expr.as_ref() {
                                 if !escopo_vars.contains_key(nome_id) {
@@ -585,9 +942,36 @@ impl<'a> VerificadorTipos<'a> {
                                     )
                                 ));
                             }
-                            return metodo.tipo_retorno.clone().unwrap_or(Tipo::Vazio);
+
+                            let param_tipos: Vec<Tipo> = metodo
+                                .parametros
+                                .iter()
+                                .map(|p| self.normalize_tipo_ro(&p.tipo, &ns_cls).0)
+                                .collect();
+                            let min_args = metodo
+                                .parametros
+                                .iter()
+                                .filter(|p| p.valor_padrao.is_none())
+                                .count();
+                            self.validar_chamada_com_opcionais(
+                                metodo_nome,
+                                &param_tipos,
+                                min_args,
+                                args,
+                                namespace_atual,
+                                classe_atual,
+                                escopo_vars,
+                            );
+                            return metodo
+                                .tipo_retorno
+                                .as_ref()
+                                .map(|r| self.normalize_tipo_ro(r, &ns_cls).0)
+                                .unwrap_or(Tipo::Vazio);
                         }
                     }
+                }
+                for arg in args {
+                    self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
                 }
                 Tipo::Inferido
             }
@@ -659,17 +1043,18 @@ impl<'a> VerificadorTipos<'a> {
                         }
                     }
                     if let Some(class_info) = self.resolved_classes.get(nome_classe) {
+                        let ns_cls = self.get_namespace_from_full_name(nome_classe);
                         if let Some(prop) = class_info
                             .properties
                             .iter()
                             .find(|p| p.nome == *membro_nome)
                         {
-                            return prop.tipo.clone();
+                            return self.normalize_tipo_ro(&prop.tipo, &ns_cls).0;
                         }
                         if let Some(field) =
                             class_info.fields.iter().find(|f| f.nome == *membro_nome)
                         {
-                            return field.tipo.clone();
+                            return self.normalize_tipo_ro(&field.tipo, &ns_cls).0;
                         }
                     }
                 }
@@ -724,6 +1109,79 @@ impl<'a> VerificadorTipos<'a> {
             }
             Expressao::Comparacao(_, _, _) => Tipo::Booleano,
             Expressao::Logica(_, _, _) => Tipo::Booleano,
+            Expressao::Chamada(nome, _) => {
+                if let Some(t) = escopo_vars.get(nome) {
+                    match t {
+                        Tipo::Delegado(fqn) => {
+                            if let Some((_, ret)) = self.assinatura_delegado(fqn) {
+                                return ret;
+                            }
+                        }
+                        Tipo::Funcao(_, ret) => return (**ret).clone(),
+                        _ => {}
+                    }
+                }
+                let fqn_fn = self.resolver_nome_funcao(nome, namespace_atual);
+                if let Some(Declaracao::DeclaracaoFuncao(func)) =
+                    self.simbolos_namespaces.get(&fqn_fn)
+                {
+                    let ns_f = self.get_namespace_from_full_name(&fqn_fn);
+                    return func
+                        .tipo_retorno
+                        .as_ref()
+                        .map(|r| self.normalize_tipo_ro(r, &ns_f).0)
+                        .unwrap_or(Tipo::Vazio);
+                }
+                Tipo::Inferido
+            }
+            Expressao::ChamadaIndireta(alvo, _) => {
+                match self.get_expr_type(alvo, namespace_atual, classe_atual, escopo_vars) {
+                    Tipo::Delegado(fqn) => self
+                        .assinatura_delegado(&fqn)
+                        .map(|(_, r)| r)
+                        .unwrap_or(Tipo::Inferido),
+                    Tipo::Funcao(_, ret) => *ret,
+                    _ => Tipo::Inferido,
+                }
+            }
+            Expressao::ChamadaMetodo(obj, metodo, _) => {
+                let obj_tipo = self.get_expr_type(obj, namespace_atual, classe_atual, escopo_vars);
+                match obj_tipo {
+                    Tipo::Delegado(fqn) if metodo == "Invocar" => self
+                        .assinatura_delegado(&fqn)
+                        .map(|(_, r)| r)
+                        .unwrap_or(Tipo::Inferido),
+                    Tipo::Funcao(_, ret) if metodo == "Invocar" => *ret,
+                    Tipo::Classe(nome_cls) => {
+                        let ns_cls = self.get_namespace_from_full_name(&nome_cls);
+                        if let Some(ci) = self.resolved_classes.get(&nome_cls) {
+                            if let Some(m) = ci.methods.get(metodo) {
+                                return m
+                                    .tipo_retorno
+                                    .as_ref()
+                                    .map(|r| self.normalize_tipo_ro(r, &ns_cls).0)
+                                    .unwrap_or(Tipo::Vazio);
+                            }
+                            if let Some(prop) = ci.properties.iter().find(|p| p.nome == *metodo) {
+                                if let Tipo::Delegado(fqn) = self.normalize_tipo_ro(&prop.tipo, &ns_cls).0 {
+                                    if let Some((_, ret)) = self.assinatura_delegado(&fqn) {
+                                        return ret;
+                                    }
+                                }
+                            }
+                            if let Some(field) = ci.fields.iter().find(|f| f.nome == *metodo) {
+                                if let Tipo::Delegado(fqn) = self.normalize_tipo_ro(&field.tipo, &ns_cls).0 {
+                                    if let Some((_, ret)) = self.assinatura_delegado(&fqn) {
+                                        return ret;
+                                    }
+                                }
+                            }
+                        }
+                        Tipo::Inferido
+                    }
+                    _ => Tipo::Inferido,
+                }
+            }
             _ => Tipo::Inferido,
         }
     }
@@ -746,12 +1204,17 @@ impl<'a> VerificadorTipos<'a> {
                 if self.enums.contains_key(&fqn_enum) {
                     return (Enum(fqn_enum), vec![]);
                 }
+                let fqn_del = self.resolver_nome_delegado(n, namespace_atual);
+                if self.delegados.contains_key(&fqn_del) {
+                    return (Delegado(fqn_del), vec![]);
+                }
                 (
                     Classe(self.resolver_nome_classe(n, namespace_atual)),
                     vec![],
                 )
             }
             Enum(n) => (Enum(self.resolver_nome_enum(n, namespace_atual)), vec![]),
+            Delegado(n) => (Delegado(self.resolver_nome_delegado(n, namespace_atual)), vec![]),
             Aplicado { nome, args } => {
                 // Check if it's a generic parameter
                 for scope in self.generic_scope.iter().rev() {
@@ -849,6 +1312,308 @@ impl<'a> VerificadorTipos<'a> {
                 (Opcional(Box::new(norm)), { errs })
             }
             other => (other.clone(), vec![]),
+        }
+    }
+
+    pub(crate) fn validar_argumentos_chamada(
+        &mut self,
+        nome_alvo: &str,
+        params_esperados: &[Tipo],
+        args: &[Expressao],
+        namespace_atual: &str,
+        classe_atual: Option<&String>,
+        escopo_vars: &HashMap<String, Tipo>,
+    ) {
+        self.validar_chamada_com_opcionais(
+            nome_alvo,
+            params_esperados,
+            params_esperados.len(),
+            args,
+            namespace_atual,
+            classe_atual,
+            escopo_vars,
+        );
+    }
+
+    pub(crate) fn validar_chamada_com_opcionais(
+        &mut self,
+        nome_alvo: &str,
+        params_esperados: &[Tipo],
+        min_args: usize,
+        args: &[Expressao],
+        namespace_atual: &str,
+        classe_atual: Option<&String>,
+        escopo_vars: &HashMap<String, Tipo>,
+    ) {
+        if args.len() < min_args || args.len() > params_esperados.len() {
+            self.erros.push(ErroCompilador::novo(
+                TipoErro::Semântico,
+                format!(
+                    "'{}' esperava {} argumento(s), mas recebeu {}.",
+                    nome_alvo,
+                    params_esperados.len(),
+                    args.len()
+                ),
+            ));
+            for arg in args {
+                self.inferir_tipo_expressao(arg, namespace_atual, classe_atual, escopo_vars);
+            }
+            return;
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let p_tipo = &params_esperados[i];
+            let t_arg = self.verificar_expressao_com_tipo_esperado(
+                arg,
+                p_tipo,
+                namespace_atual,
+                classe_atual,
+                escopo_vars,
+            );
+            if t_arg != Tipo::Inferido && !self.tipos_compativeis_atribuicao(p_tipo, &t_arg) {
+                self.erros.push(ErroCompilador::novo(
+                    TipoErro::Semântico,
+                    format!(
+                        "Argumento {} incompatível na chamada '{}': esperado {}, recebido {}.",
+                        i + 1,
+                        nome_alvo,
+                        p_tipo,
+                        t_arg
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// Infere o tipo de `expr` levando em conta o tipo esperado (necessário para conversão
+    /// implícita de grupo de métodos / funções em delegados, ex.: `Manipulador h = obj.Metodo;`).
+    pub(crate) fn verificar_expressao_com_tipo_esperado(
+        &mut self,
+        expr: &Expressao,
+        esperado: &Tipo,
+        namespace_atual: &str,
+        classe_atual: Option<&String>,
+        escopo_vars: &HashMap<String, Tipo>,
+    ) -> Tipo {
+        let assinatura_esperada: Option<(Vec<Tipo>, Tipo)> = match esperado {
+            Tipo::Delegado(fqn_del) => self.assinatura_delegado(fqn_del),
+            Tipo::Funcao(params, ret) => Some((params.clone(), (**ret).clone())),
+            _ => None,
+        };
+
+        if let Some((params_esp, ret_esp)) = assinatura_esperada {
+            match expr {
+                Expressao::Identificador(nome) => {
+                    let eh_var_local = escopo_vars.contains_key(nome);
+                    let eh_membro_classe = classe_atual.map_or(false, |c| {
+                        self.resolved_classes.get(c).map_or(false, |ci| {
+                            ci.properties.iter().any(|p| p.nome == *nome)
+                                || ci.fields.iter().any(|f| f.nome == *nome)
+                        })
+                    });
+                    if !eh_var_local && !eh_membro_classe {
+                        // 1) Método da classe atual sem `este.`
+                        if let Some(c_fqn) = classe_atual {
+                            if let Some(metodo) = self
+                                .resolved_classes
+                                .get(c_fqn)
+                                .and_then(|ci| ci.methods.get(nome).copied())
+                            {
+                                let ns_c = self.get_namespace_from_full_name(c_fqn);
+                                let params_m: Vec<Tipo> = metodo
+                                    .parametros
+                                    .iter()
+                                    .map(|p| self.normalize_tipo_ro(&p.tipo, &ns_c).0)
+                                    .collect();
+                                let ret_m = metodo
+                                    .tipo_retorno
+                                    .as_ref()
+                                    .map(|r| self.normalize_tipo_ro(r, &ns_c).0)
+                                    .unwrap_or(Tipo::Vazio);
+                                self.validar_assinatura_delegado(
+                                    nome,
+                                    &params_m,
+                                    &ret_m,
+                                    &params_esp,
+                                    &ret_esp,
+                                    esperado,
+                                );
+                                return esperado.clone();
+                            }
+                        }
+
+                        // 2) Função livre no namespace / global
+                        let fqn_fn = self.resolver_nome_funcao(nome, namespace_atual);
+                        if let Some(Declaracao::DeclaracaoFuncao(func)) =
+                            self.simbolos_namespaces.get(&fqn_fn).copied()
+                        {
+                            let ns_f = self.get_namespace_from_full_name(&fqn_fn);
+                            let params_f: Vec<Tipo> = func
+                                .parametros
+                                .iter()
+                                .map(|p| self.normalize_tipo_ro(&p.tipo, &ns_f).0)
+                                .collect();
+                            let ret_f = func
+                                .tipo_retorno
+                                .as_ref()
+                                .map(|r| self.normalize_tipo_ro(r, &ns_f).0)
+                                .unwrap_or(Tipo::Vazio);
+                            self.validar_assinatura_delegado(
+                                nome,
+                                &params_f,
+                                &ret_f,
+                                &params_esp,
+                                &ret_esp,
+                                esperado,
+                            );
+                            return esperado.clone();
+                        }
+                    }
+                }
+                Expressao::AcessoMembro(obj_expr, membro_nome) => {
+                    let mut is_static_access = false;
+                    let obj_tipo = if let Expressao::Identificador(nome_id) = obj_expr.as_ref() {
+                        if !escopo_vars.contains_key(nome_id) {
+                            let is_member = classe_atual
+                                .and_then(|c| self.resolved_classes.get(c))
+                                .map_or(false, |info| {
+                                    info.properties.iter().any(|p| p.nome == *nome_id)
+                                        || info.fields.iter().any(|f| f.nome == *nome_id)
+                                });
+                            let fqn_cls = self.resolver_nome_classe(nome_id, namespace_atual);
+                            if !is_member && self.classes.contains_key(&fqn_cls) {
+                                is_static_access = true;
+                                Tipo::Classe(fqn_cls)
+                            } else {
+                                self.inferir_tipo_expressao(
+                                    obj_expr,
+                                    namespace_atual,
+                                    classe_atual,
+                                    escopo_vars,
+                                )
+                            }
+                        } else {
+                            self.inferir_tipo_expressao(
+                                obj_expr,
+                                namespace_atual,
+                                classe_atual,
+                                escopo_vars,
+                            )
+                        }
+                    } else {
+                        self.inferir_tipo_expressao(
+                            obj_expr,
+                            namespace_atual,
+                            classe_atual,
+                            escopo_vars,
+                        )
+                    };
+
+                    if let Tipo::Classe(ref nome_classe) = obj_tipo {
+                        if let Some(class_info) = self.resolved_classes.get(nome_classe).cloned() {
+                            let eh_campo_ou_prop = class_info
+                                .properties
+                                .iter()
+                                .any(|p| p.nome == *membro_nome)
+                                || class_info.fields.iter().any(|f| f.nome == *membro_nome);
+                            if !eh_campo_ou_prop {
+                                if let Some(metodo) = class_info.methods.get(membro_nome).copied() {
+                                    if metodo.eh_estatica && !is_static_access {
+                                        self.erros.push(ErroCompilador::novo(
+                                            TipoErro::Semântico,
+                                            format!(
+                                                "O método '{}' de '{}' é estático e não pode ser convertido para delegado a partir de uma instância.",
+                                                membro_nome, nome_classe
+                                            ),
+                                        ));
+                                    } else if !metodo.eh_estatica && is_static_access {
+                                        self.erros.push(ErroCompilador::novo(
+                                            TipoErro::Semântico,
+                                            format!(
+                                                "O método '{}' de '{}' não é estático e requer uma instância para conversão em delegado.",
+                                                membro_nome, nome_classe
+                                            ),
+                                        ));
+                                    }
+
+                                    let is_private = metodo.modificador == ModificadorAcesso::Privado;
+                                    let is_protected =
+                                        metodo.modificador == ModificadorAcesso::Protegido;
+                                    let inside_same =
+                                        classe_atual.map_or(false, |c| c == nome_classe);
+                                    let inside_sub = classe_atual
+                                        .map_or(false, |c| self.is_subclass_of(c, nome_classe));
+                                    if (is_private && !inside_same)
+                                        || (is_protected && !inside_same && !inside_sub)
+                                    {
+                                        self.erros.push(ErroCompilador::novo(
+                                            TipoErro::Semântico,
+                                            format!(
+                                                "O método '{}' de '{}' é inacessível para conversão em delegado.",
+                                                membro_nome, nome_classe
+                                            ),
+                                        ));
+                                    }
+
+                                    let ns_c = self.get_namespace_from_full_name(nome_classe);
+                                    let params_m: Vec<Tipo> = metodo
+                                        .parametros
+                                        .iter()
+                                        .map(|p| self.normalize_tipo_ro(&p.tipo, &ns_c).0)
+                                        .collect();
+                                    let ret_m = metodo
+                                        .tipo_retorno
+                                        .as_ref()
+                                        .map(|r| self.normalize_tipo_ro(r, &ns_c).0)
+                                        .unwrap_or(Tipo::Vazio);
+                                    self.validar_assinatura_delegado(
+                                        &format!("{}.{}", nome_classe, membro_nome),
+                                        &params_m,
+                                        &ret_m,
+                                        &params_esp,
+                                        &ret_esp,
+                                        esperado,
+                                    );
+                                    return esperado.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.inferir_tipo_expressao(expr, namespace_atual, classe_atual, escopo_vars)
+    }
+
+    fn validar_assinatura_delegado(
+        &mut self,
+        nome_alvo: &str,
+        params_alvo: &[Tipo],
+        ret_alvo: &Tipo,
+        params_esp: &[Tipo],
+        ret_esp: &Tipo,
+        delegado_tipo: &Tipo,
+    ) {
+        if params_alvo != params_esp || ret_alvo != ret_esp {
+            let fmt_sig = |ps: &[Tipo], r: &Tipo| -> String {
+                let args = ps
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({}) -> {}", args, r)
+            };
+            self.erros.push(ErroCompilador::novo(
+                TipoErro::Semântico,
+                format!(
+                    "Nenhuma sobrecarga para '{}' corresponde ao delegado '{}' (esperado {}, encontrado {}).",
+                    nome_alvo,
+                    delegado_tipo,
+                    fmt_sig(params_esp, ret_esp),
+                    fmt_sig(params_alvo, ret_alvo)
+                ),
+            ));
         }
     }
 

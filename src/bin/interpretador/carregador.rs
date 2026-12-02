@@ -242,7 +242,108 @@ pub(crate) fn carregar_definicoes(vm: &mut VM) -> Result<(), String> {
             }
         }
     }
+    registrar_excecoes_padrao(vm);
     Ok(())
+}
+
+/// Registra a hierarquia `Sistema.Erros.*` da biblioteca padrão na VM.
+/// Essas classes vivem no `.pbl` (não no `.pbc` do usuário), então não
+/// passam por `DEFINE_CLASS`; sem este registro, `capture` por tipo não
+/// conseguiria resolver a cadeia de herança das exceções da stdlib.
+pub(crate) fn registrar_excecoes_padrao(vm: &mut VM) {
+    const ERRO_BASE: &str = "Sistema.Erros.Erro";
+    const DERIVADAS: &[(&str, &[&str])] = &[
+        ("Sistema.Erros.ErroArgumento", &[]),
+        ("Sistema.Erros.ErroIndice", &[]),
+        ("Sistema.Erros.ErroNulo", &[]),
+        ("Sistema.Erros.ErroOperacao", &[]),
+        ("Sistema.Erros.ErroFormato", &[]),
+        ("Sistema.Erros.ErroEstado", &[]),
+        ("Sistema.Erros.ErroIo", &["Codigo"]),
+    ];
+
+    if !vm.classes.contains_key(ERRO_BASE) {
+        vm.classes.insert(
+            ERRO_BASE.to_string(),
+            ClasseInfo {
+                nome: ERRO_BASE.to_string(),
+                campos: vec!["Mensagem".to_string(), "Pilha".to_string()],
+                metodos: HashMap::new(),
+                campos_estaticos: Rc::new(RefCell::new(HashMap::new())),
+                metodos_estaticos: HashMap::new(),
+                construtor: None,
+                nome_classe_pai: None,
+                construtor_params: Vec::new(),
+                base_construtor_args: Vec::new(),
+                constructor_body: Vec::new(),
+            },
+        );
+    }
+
+    for (fqn, extras) in DERIVADAS {
+        if vm.classes.contains_key(*fqn) {
+            continue;
+        }
+        let mut campos = vec!["Mensagem".to_string(), "Pilha".to_string()];
+        campos.extend(extras.iter().map(|s| s.to_string()));
+        vm.classes.insert(
+            fqn.to_string(),
+            ClasseInfo {
+                nome: fqn.to_string(),
+                campos,
+                metodos: HashMap::new(),
+                campos_estaticos: Rc::new(RefCell::new(HashMap::new())),
+                metodos_estaticos: HashMap::new(),
+                construtor: None,
+                nome_classe_pai: Some(ERRO_BASE.to_string()),
+                construtor_params: Vec::new(),
+                base_construtor_args: Vec::new(),
+                constructor_body: Vec::new(),
+            },
+        );
+    }
+}
+
+/// Monta um `Valor::Objeto` de exceção da stdlib (`Sistema.Erros.*`)
+/// com os campos padrão: `Mensagem` (args[0]), `Pilha` vazia e campos
+/// extras conforme a classe.
+pub(crate) fn objeto_excecao_stdlib(fqn: &str, args: Vec<Valor>) -> Valor {
+    let mut campos = HashMap::new();
+    let mensagem = args
+        .first()
+        .map(|v| match v {
+            Valor::Texto(s) => s.clone(),
+            outro => outro.to_string(),
+        })
+        .unwrap_or_default();
+    campos.insert("Mensagem".to_string(), Valor::Texto(mensagem));
+    campos.insert("Pilha".to_string(), Valor::Texto(String::new()));
+    if fqn == "Sistema.Erros.ErroIo" {
+        let codigo = args
+            .get(1)
+            .map(|v| {
+                if let Valor::Inteiro(n) = v {
+                    *n
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+        campos.insert("Codigo".to_string(), Valor::Inteiro(codigo));
+    }
+    Valor::Objeto {
+        nome_classe: fqn.to_string(),
+        campos: Rc::new(RefCell::new(campos)),
+        metodos: HashMap::new(),
+    }
+}
+
+/// Se `erro` for um erro de exceção codificado (`EXC|<fqn>|<mensagem>`),
+/// retorna `(fqn, mensagem)`; caso contrário retorna `None`.
+pub(crate) fn decodificar_erro_excecao(erro: &str) -> Option<(String, String)> {
+    let resto = erro.strip_prefix("EXC|")?;
+    let (fqn, mensagem) = resto.split_once('|')?;
+    Some((fqn.to_string(), mensagem.to_string()))
 }
 
 pub(crate) fn parse_definicao_funcao(

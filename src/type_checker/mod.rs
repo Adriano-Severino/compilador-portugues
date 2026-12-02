@@ -22,6 +22,7 @@ impl<'a> VerificadorTipos<'a> {
             classes: HashMap::new(),
             interfaces: HashMap::new(),
             enums: HashMap::new(),
+            delegados: HashMap::new(),
             resolved_classes: HashMap::new(),
             erros: Vec::new(),
             biblioteca_externa: None,
@@ -29,6 +30,7 @@ impl<'a> VerificadorTipos<'a> {
             generic_scope: Vec::new(),
             stdlib_namespaces: std::collections::HashSet::new(),
             em_contexto_excecao: 0,
+            retorno_atual: None,
         };
         vt.inicializar_tipos_integrados();
         vt
@@ -213,6 +215,9 @@ impl<'a> VerificadorTipos<'a> {
             if let Declaracao::DeclaracaoEnum(en) = decl {
                 self.enums.insert(nome.clone(), en);
             }
+            if let Declaracao::DeclaracaoDelegado(del) = decl {
+                self.delegados.insert(nome.clone(), del);
+            }
             self.simbolos_namespaces.insert(nome, decl);
         }
         for ns in &programa.namespaces {
@@ -227,6 +232,9 @@ impl<'a> VerificadorTipos<'a> {
                 }
                 if let Declaracao::DeclaracaoEnum(en) = decl {
                     self.enums.insert(fqn.clone(), en);
+                }
+                if let Declaracao::DeclaracaoDelegado(del) = decl {
+                    self.delegados.insert(fqn.clone(), del);
                 }
                 self.simbolos_namespaces.insert(fqn, decl);
             }

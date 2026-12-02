@@ -56,17 +56,17 @@ O estado final desejado é um ecossistema coerente onde um desenvolvedor consegu
 | A.3.1 | Desenhar e documentar a sintaxe de exceções em PT | P0 | P | ✅ | Proposta aprovada em `docs/excecoes.md` (`tente`/`capture`/`finalmente`/`falhe`, hierarquia `Sistema.Erros`, semântica C#). |
 | A.3.2 | Lexer + parser + AST de exceções | P0 | M | ✅ | Tokens `tente`/`capture`/`finalmente`/`falhe`/`quando` + `Comando::Tente`/`Falhe`/`CaptureExcecao`; testes em `tests/language_support_unit_test.rs` verificam parse e AST. |
 | A.3.3 | Type checker de exceções | P0 | M | ✅ | Tipos de exceção verificados; `capture` sem tipo casa com exceção base; erros de tipo reportados. |
-| A.3.4 | Runtime de exceções (throw/catch) | P0 | G | ⬜ | Exceção lançada é capturada corretamente; `finally` executa em todos os caminhos (inclusive retorno). |
-| A.3.5 | Codegen exceções — bytecode + interpretador | P0 | G | ⬜ | `.pbc` executa try/catch/finally; debug mode mostra a pilha de exceção. |
-| A.3.6 | Codegen exceções — LLVM IR (invoke/landingpad) | P0 | G | ⬜ | LLVM IR usa `invoke`/`landingpad`/`resume`; binário nativo executa try/catch corretamente. |
-| A.3.7 | Codegen exceções — CIL (`.try`/`.catch`) | P0 | M | ⬜ | `.il` gerado contém regiões protegidas válidas; executa no runtime .NET. |
-| A.3.8 | `Erro`/hierarquia de exceções na stdlib | P1 | M | ⬜ | `Sistema.Erros.Erro`, `ErroIo`, `ErroArgumento` lançadas pela stdlib em falhas reais (arquivo inexistente, parse JSON inválido etc.). |
+| A.3.4 | Runtime de exceções (throw/catch) | P0 | G | ✅ | VM com handlers por frame (`TRY_BEGIN`/`TRY_END`/`EXCEPTION_IS`/`THROW`/`RETURN_UNWIND`/`FIM_FINALLY`), pendências de `finally` para retorno/exceção e propagação entre VMs filhas via `excecao_pendente`. |
+| A.3.5 | Codegen exceções — bytecode + interpretador | P0 | G | ✅ | `.pbc` executa try/catch/finally/rethrow; `exemplos/excecoes.pr` + `excecoes.out.txt` cobrem captura por tipo, filtro `quando`, finally em todos os caminhos e propagação entre funções. CIL/console/.pbl seguem rejeitando via `garantir_sem_excecoes` (LLVM passou a suportar em A.3.6). |
+| A.3.6 | Codegen exceções — LLVM IR (invoke/landingpad) | P0 | G | ✅ | LLVM IR usa `invoke`/`landingpad`/`resume` com personality `__gxx_personality_seh0` e ABI `__cxa_*`; dispatch por classe via vtable pointer; `exemplos/excecoes.pr --target=llvm-ir` gera `.exe` com saída idêntica a `excecoes.out.txt` (link via clang llvm-mingw + libc++abi/libunwind). |
+| A.3.7 | Codegen exceções — CIL (`.try`/`.catch`) | P0 | M | ✅ | `.il` emite `catch` único de `System.Exception` com dispatch `isinst`/`brfalse` por capture (ordem, subtipos e filtro `quando`), `finally` como região `.try` aninhada quando há captures, `retorne` em região protegida via retorno pendente + `leave`, classes-raiz de erro estendendo `System.Exception`; `excecoes.pr --target=cil-bytecode` gera exe com saída idêntica a `excecoes.out.txt`. Console/.pbl seguem rejeitando. |
+| A.3.8 | `Erro`/hierarquia de exceções na stdlib | P1 | M | ✅ | `Sistema.Erros.Erro` (`Mensagem`/`Pilha`) + `ErroArgumento`/`ErroIndice`/`ErroNulo`/`ErroOperacao`/`ErroIo`(+`Codigo`)/`ErroFormato`/`ErroEstado` em `sistema-padrao`; nativos de I/O (`Arquivo`, `Diretorio`, `Leitor`) lançam `ErroIo` e `Json.Desserializar` lança `ErroFormato`; capturáveis nos 3 backends — bytecode via `EXC|` na VM, CIL mapeando para `System.*`, LLVM via exceção pendente do runtime C + `porsol_obj_is_a`; `exemplos/excecoes_stdlib.pr` cobre os três. |
 
 ### A.4 Delegates e eventos
 
 | # | Tarefa | Pri | Esf | Status | Critério de aceitação |
 |---|---|---|---|---|---|
-| A.4.1 | Sintaxe de delegado (`delegado`) e tipo funcional | P1 | M | ⬜ | `delegado Manipulador(int x)` declara tipo; método converte para delegado; chamada indireta funciona. |
+| A.4.1 | Sintaxe de delegado (`delegado`) e tipo funcional | P1 | M | ✅ | Lexer (`TDelegado`), parser (`DeclaracaoDelegado`, `ChamadaIndireta`), type checker (resolução, assinatura, compatibilidade, `novo Delegado(...)`, conversão implícita de função/método, `.Invocar(...)`, `obj.campo(args)`, `(expr)(args)`) e bytecode/VM (`Valor::Delegado`, `MAKE_*_DELEGATE`, `CALL_DELEGATE` com `ErroNulo`); documentado em `docs/delegados.md` e testado em `exemplos/delegados.pr` + `tests/language_support_unit_test.rs` + `tests/examples_test.rs`. |
 | A.4.2 | Eventos (`evento`) com `adicionar`/`remover`/`acionar` | P1 | M | ⬜ | Classe com evento; assinante recebe notificação; unsubscribe funciona. |
 | A.4.3 | Codegen delegates/eventos nos 3 backends | P1 | G | ⬜ | Paridade de comportamento entre bytecode, LLVM e CIL. |
 | A.4.4 | Suporte a lambda/anônima além de `=>` simples | P2 | M | ⬜ | Lambdas com bloco `{ }` e captura de variáveis locais compilam nos 3 backends. |

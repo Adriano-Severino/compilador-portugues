@@ -10,6 +10,7 @@ use crate::library_loader::LibSimbolo;
 /// O gerador de código para o alvo Bytecode.
 pub struct BytecodeGenerator<'a> {
     programa: &'a ast::Programa,
+    root_programa: &'a ast::Programa,
     type_checker: &'a crate::type_checker::VerificadorTipos<'a>,
     namespace_path: String,
     bytecode_instructions: Vec<String>,
@@ -18,6 +19,13 @@ pub struct BytecodeGenerator<'a> {
     current_class_name: Option<String>,
     // Parâmetros locais do método/construtor atual (para desambiguar nome igual a propriedade)
     current_params: Option<HashSet<String>>,
+    // Pilha de variáveis ocultas que guardam a exceção capturada por
+    // cada 'capture' em geração. Usada por 'falhe;' (rethrow).
+    capture_stack: Vec<String>,
+    // Tipos das variáveis locais e parâmetros no escopo atual (para resolução de delegados).
+    var_tipos: HashMap<String, ast::Tipo>,
+    // Tipo de retorno esperado da função/método atual.
+    current_return_type: Option<ast::Tipo>,
 }
 
 impl<'a> BytecodeGenerator<'a> {
@@ -27,6 +35,7 @@ impl<'a> BytecodeGenerator<'a> {
     ) -> Self {
         Self {
             programa,
+            root_programa: programa,
             type_checker,
             namespace_path: String::new(),
             bytecode_instructions: Vec::new(),
@@ -34,6 +43,9 @@ impl<'a> BytecodeGenerator<'a> {
             construtor_params_por_classe: HashMap::new(),
             current_class_name: None,
             current_params: None,
+            capture_stack: Vec::new(),
+            var_tipos: HashMap::new(),
+            current_return_type: None,
         }
     }
 
@@ -52,6 +64,7 @@ impl<'a> BytecodeGenerator<'a> {
                     namespaces: vec![],
                     declaracoes: namespace.declaracoes.clone(),
                 },
+                root_programa: self.root_programa,
                 type_checker: self.type_checker,
                 namespace_path: namespace.nome.clone(),
                 bytecode_instructions: Vec::new(),
@@ -59,6 +72,9 @@ impl<'a> BytecodeGenerator<'a> {
                 construtor_params_por_classe: self.construtor_params_por_classe.clone(),
                 current_class_name: None,
                 current_params: None,
+                capture_stack: Vec::new(),
+                var_tipos: HashMap::new(),
+                current_return_type: None,
             };
             self.bytecode_instructions.extend(sub.generate());
         }
@@ -78,6 +94,7 @@ impl<'a> BytecodeGenerator<'a> {
                     namespaces: vec![],
                     declaracoes: namespace.declaracoes.clone(),
                 },
+                root_programa: self.root_programa,
                 type_checker: self.type_checker,
                 namespace_path: namespace.nome.clone(),
                 bytecode_instructions: Vec::new(),
@@ -85,6 +102,9 @@ impl<'a> BytecodeGenerator<'a> {
                 construtor_params_por_classe: self.construtor_params_por_classe.clone(),
                 current_class_name: None,
                 current_params: None,
+                capture_stack: Vec::new(),
+                var_tipos: HashMap::new(),
+                current_return_type: None,
             };
             self.bytecode_instructions
                 .extend(sub.generate_for_library());

@@ -21,6 +21,22 @@ use rust_decimal::Decimal;
 
 // ===== Utilitários compartilhados entre os dispatchers nativos =====
 
+/// Erro de exceção capturável: a VM decodifica `EXC|<fqn>|<mensagem>`
+/// e lança o objeto de exceção correspondente em `Sistema.Erros`.
+fn exc(fqn: &str, detalhe: impl std::fmt::Display) -> String {
+    format!("EXC|{}|{}", fqn, detalhe)
+}
+
+/// Falha de I/O → `Sistema.Erros.ErroIo`.
+fn falha_io(contexto: &str, e: &std::io::Error) -> String {
+    exc("Sistema.Erros.ErroIo", format!("{}: {}", contexto, e))
+}
+
+/// Falha de parsing/conversão → `Sistema.Erros.ErroFormato`.
+fn falha_formato(contexto: &str, detalhe: impl std::fmt::Display) -> String {
+    exc("Sistema.Erros.ErroFormato", format!("{}: {}", contexto, detalhe))
+}
+
 /// Converte um Valor para String preservando Texto sem formatação extra.
 fn texto_de(v: &Valor) -> String {
     match v {
@@ -470,6 +486,13 @@ fn valor_para_json(v: &Valor) -> serde_json::Value {
             serde_json::Value::Object(mapa)
         }
         Valor::Task { .. } => serde_json::Value::Null,
+        Valor::Excecao { tipo, mensagem } => {
+            serde_json::json!({ "tipo": tipo, "mensagem": mensagem })
+        }
+        Valor::ExcecaoPendente => serde_json::Value::Null,
+        Valor::Delegado { nome_funcao, .. } => {
+            serde_json::Value::from(format!("<delegado:{}>", nome_funcao))
+        }
     }
 }
 
@@ -762,7 +785,7 @@ pub(crate) async fn despachar_nativo_assincrono(
                 .unwrap_or_default();
             let conteudo = tokio::fs::read_to_string(&caminho)
                 .await
-                .map_err(|e| format!("LerArquivoAssíncrono: {}", e))?;
+                .map_err(|e| falha_io("Arquivo::LerTextoAssincrono", &e))?;
             Ok(Valor::Texto(conteudo))
         }
         "EscreverArquivoAssíncrono" | "EscreverArquivoAssincrono" | "Arquivo::EscreverTextoAssíncrono" | "Arquivo::EscreverTextoAssincrono" => {
@@ -771,7 +794,7 @@ pub(crate) async fn despachar_nativo_assincrono(
             let conteudo = it.next().map(|v| texto_de(&v)).unwrap_or_default();
             tokio::fs::write(&caminho, conteudo.as_bytes())
                 .await
-                .map_err(|e| format!("EscreverArquivoAssíncrono: {}", e))?;
+                .map_err(|e| falha_io("Arquivo::EscreverTextoAssincrono", &e))?;
             Ok(Valor::Nulo)
         }
         "VerificarArquivoAssíncrono" | "VerificarArquivoAssincrono" | "Arquivo::ExisteAssíncrono" | "Arquivo::ExisteAssincrono" => {
@@ -793,10 +816,10 @@ pub(crate) async fn despachar_nativo_assincrono(
                 .create(true)
                 .open(&caminho)
                 .await
-                .map_err(|e| format!("AdicionarTextoAssíncrono: {}", e))?;
+                .map_err(|e| falha_io("Arquivo::AdicionarTextoAssincrono", &e))?;
             file.write_all(conteudo.as_bytes())
                 .await
-                .map_err(|e| format!("AdicionarTextoAssíncrono: {}", e))?;
+                .map_err(|e| falha_io("Arquivo::AdicionarTextoAssincrono", &e))?;
             Ok(Valor::Nulo)
         }
 
@@ -964,15 +987,15 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .next()
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            let conteudo =
-                fs::read_to_string(&caminho).map_err(|e| format!("Arquivo::LerTexto: {}", e))?;
+            let conteudo = fs::read_to_string(&caminho)
+                .map_err(|e| falha_io("Arquivo::LerTexto", &e))?;
             Ok(Valor::Texto(conteudo))
         }
         "Arquivo::EscreverTexto" => {
             let mut it = args.into_iter();
             let caminho = it.next().map(|v| v.to_string()).unwrap_or_default();
             let conteudo = it.next().map(|v| v.to_string()).unwrap_or_default();
-            fs::write(&caminho, &conteudo).map_err(|e| format!("Arquivo::EscreverTexto: {}", e))?;
+            fs::write(&caminho, &conteudo).map_err(|e| falha_io("Arquivo::EscreverTexto", &e))?;
             Ok(Valor::Nulo)
         }
         "Arquivo::AdicionarTexto" => {
@@ -984,9 +1007,9 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .append(true)
                 .create(true)
                 .open(&caminho)
-                .map_err(|e| format!("Arquivo::AdicionarTexto: {}", e))?;
+                .map_err(|e| falha_io("Arquivo::AdicionarTexto", &e))?;
             f.write_all(conteudo.as_bytes())
-                .map_err(|e| format!("Arquivo::AdicionarTexto: {}", e))?;
+                .map_err(|e| falha_io("Arquivo::AdicionarTexto", &e))?;
             Ok(Valor::Nulo)
         }
         "Arquivo::Existe" => {
@@ -1003,21 +1026,21 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .next()
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            fs::remove_file(&caminho).map_err(|e| format!("Arquivo::Excluir: {}", e))?;
+            fs::remove_file(&caminho).map_err(|e| falha_io("Arquivo::Excluir", &e))?;
             Ok(Valor::Nulo)
         }
         "Arquivo::Copiar" => {
             let mut it = args.into_iter();
             let origem = it.next().map(|v| v.to_string()).unwrap_or_default();
             let destino = it.next().map(|v| v.to_string()).unwrap_or_default();
-            fs::copy(&origem, &destino).map_err(|e| format!("Arquivo::Copiar: {}", e))?;
+            fs::copy(&origem, &destino).map_err(|e| falha_io("Arquivo::Copiar", &e))?;
             Ok(Valor::Nulo)
         }
         "Arquivo::Mover" => {
             let mut it = args.into_iter();
             let origem = it.next().map(|v| v.to_string()).unwrap_or_default();
             let destino = it.next().map(|v| v.to_string()).unwrap_or_default();
-            fs::rename(&origem, &destino).map_err(|e| format!("Arquivo::Mover: {}", e))?;
+            fs::rename(&origem, &destino).map_err(|e| falha_io("Arquivo::Mover", &e))?;
             Ok(Valor::Nulo)
         }
 
@@ -1036,7 +1059,7 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .next()
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            fs::create_dir_all(&caminho).map_err(|e| format!("Diretorio::Criar: {}", e))?;
+            fs::create_dir_all(&caminho).map_err(|e| falha_io("Diretorio::Criar", &e))?;
             Ok(Valor::Nulo)
         }
         "Diretorio::Excluir" => {
@@ -1044,9 +1067,9 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
             let caminho = it.next().map(|v| v.to_string()).unwrap_or_default();
             let recursivo = matches!(it.next(), Some(Valor::Booleano(true)));
             if recursivo {
-                fs::remove_dir_all(&caminho).map_err(|e| format!("Diretorio::Excluir: {}", e))?;
+                fs::remove_dir_all(&caminho).map_err(|e| falha_io("Diretorio::Excluir", &e))?;
             } else {
-                fs::remove_dir(&caminho).map_err(|e| format!("Diretorio::Excluir: {}", e))?;
+                fs::remove_dir(&caminho).map_err(|e| falha_io("Diretorio::Excluir", &e))?;
             }
             Ok(Valor::Nulo)
         }
@@ -1063,7 +1086,7 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .map(|v| v.to_string())
                 .unwrap_or_default();
             std::env::set_current_dir(&caminho)
-                .map_err(|e| format!("Diretorio::DefinirAtual: {}", e))?;
+                .map_err(|e| falha_io("Diretorio::DefinirAtual", &e))?;
             Ok(Valor::Nulo)
         }
         "Diretorio::ObterArquivos" | "Diretorio::ObterDiretorios" => {
@@ -1074,7 +1097,7 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .unwrap_or_default();
             let quer_arquivos = chave == "Diretorio::ObterArquivos";
             let entradas = fs::read_dir(&caminho)
-                .map_err(|e| format!("{}: {}", chave, e))?;
+                .map_err(|e| falha_io(chave, &e))?;
             let mut nomes = Vec::new();
             for entrada in entradas.flatten() {
                 let meta = match entrada.metadata() {
@@ -1098,7 +1121,7 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .next()
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            let meta = fs::metadata(&caminho).map_err(|e| format!("Arquivo::Tamanho: {}", e))?;
+            let meta = fs::metadata(&caminho).map_err(|e| falha_io("Arquivo::Tamanho", &e))?;
             Ok(Valor::Inteiro(meta.len() as i64))
         }
         "Arquivo::Criar" => {
@@ -1111,7 +1134,7 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .create(true)
                 .append(true)
                 .open(&caminho)
-                .map_err(|e| format!("Arquivo::Criar: {}", e))?;
+                .map_err(|e| falha_io("Arquivo::Criar", &e))?;
             Ok(Valor::Nulo)
         }
         "Arquivo::LerLinhas" => {
@@ -1121,7 +1144,7 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .map(|v| v.to_string())
                 .unwrap_or_default();
             let conteudo =
-                fs::read_to_string(&caminho).map_err(|e| format!("Arquivo::LerLinhas: {}", e))?;
+                fs::read_to_string(&caminho).map_err(|e| falha_io("Arquivo::LerLinhas", &e))?;
             let linhas = conteudo
                 .lines()
                 .map(|l| Valor::Texto(l.to_string()))
@@ -1220,7 +1243,7 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .map(|v| v.to_string())
                 .unwrap_or_default();
             let conteudo =
-                fs::read_to_string(&caminho).map_err(|e| format!("Leitor::Abrir: {}", e))?;
+                fs::read_to_string(&caminho).map_err(|e| falha_io("Leitor::Abrir", &e))?;
             let mut campos = HashMap::new();
             campos.insert("__restante".to_string(), Valor::Texto(conteudo));
             campos.insert("__fechado".to_string(), Valor::Booleano(false));
@@ -1485,7 +1508,7 @@ pub(crate) fn despachar_nativo_estatico(chave: &str, args: Vec<Valor>) -> Result
                 .unwrap_or_default();
             match serde_json::from_str::<serde_json::Value>(&json) {
                 Ok(v) => Ok(json_para_valor(&v)),
-                Err(e) => Err(format!("Json::Desserializar: JSON inválido: {}", e)),
+                Err(e) => Err(falha_formato("Json::Desserializar", format!("JSON inválido: {}", e))),
             }
         }
         "Json::SerializarFormatado" => {

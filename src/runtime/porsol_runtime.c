@@ -15,6 +15,7 @@
 #include "porsol_runtime.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -457,6 +458,106 @@ i8 *porsol_obj_new(const char *fqn) {
         o->estado = NULL;
     }
     return (i8 *)o;
+}
+
+/* ================================================================== */
+/* Exceções capturáveis (Sistema.Erros)                               */
+/* ================================================================== */
+
+/* Exceção pendente: nativos que falham registram aqui um objeto Erro;
+   o backend LLVM consome via porsol_take_exc após a chamada nativa e
+   lança o objeto com __cxa_throw. */
+static void *porsol_exc_pending = NULL;
+
+static PorsolObj *erro_novo(const char *fqn, const char *mensagem, int codigo) {
+    PorsolObj *o = (PorsolObj *)porsol_obj_new(fqn);
+    obj_set_campo(o, "Mensagem", v_text(mensagem ? mensagem : ""));
+    obj_set_campo(o, "Pilha", v_text(""));
+    obj_set_campo(o, "Codigo", v_int(codigo));
+    return o;
+}
+
+/* Tamanho de PorsolObj: o backend LLVM copia o objeto para storage de
+   __cxa_allocate_exception antes de lançar (o ABI exige que o objeto
+   lançado seja precedido pelo cabeçalho __cxa_exception). */
+unsigned long long porsol_obj_sizeof(void) {
+    return (unsigned long long)sizeof(PorsolObj);
+}
+
+/* Registra uma exceção pendente (a primeira falha vence). */
+void porsol_raise_erro(const char *fqn, const char *mensagem, int codigo) {
+    if (!porsol_exc_pending) {
+        porsol_exc_pending = erro_novo(fqn, mensagem, codigo);
+    }
+}
+
+/* Consome e limpa a exceção pendente; retorna NULL se não houver. */
+void *porsol_take_exc(void) {
+    void *e = porsol_exc_pending;
+    porsol_exc_pending = NULL;
+    return e;
+}
+
+/* Teste de tipo para `capture`: 1 se `obj` é um PorsolObj cujo FQN é
+   `base_fqn` ou deriva dele. Toda classe Sistema.Erros.Erro* deriva de
+   Sistema.Erros.Erro. Retorna 0 para objetos que não são PorsolObj
+   (ex.: structs de classes definidas pelo usuário). */
+int porsol_obj_is_a(void *obj, const char *base_fqn) {
+    if (!obj || !base_fqn || !*base_fqn) return 0;
+    PorsolObj *o = (PorsolObj *)obj;
+    if (o->magic != PORSOL_OBJ_MAGIC || !o->fqn) return 0;
+    if (!strcmp(o->fqn, base_fqn)) return 1;
+    if (!strcmp(base_fqn, "Sistema.Erros.Erro") &&
+        !strncmp(o->fqn, "Sistema.Erros.Erro", 18)) {
+        return 1;
+    }
+    return 0;
+}
+
+static const char *arg_texto(int idx, int argc, const PorsolValue *args);
+static double arg_num(int idx, int argc, const PorsolValue *args);
+
+/* Construtor de classes Sistema.Erros.*: args[0]=self, args[1]=mensagem,
+   args[2]=codigo (opcional, usado por ErroIo). */
+static void ctor_erro(PorsolObj *self, int argc, const PorsolValue *args) {
+    const char *msg = argc > 1 ? arg_texto(1, argc, args) : "";
+    obj_set_campo(self, "Mensagem", v_text(msg ? msg : ""));
+    obj_set_campo(self, "Pilha", v_text(""));
+    int codigo = argc > 2 ? (int)arg_num(2, argc, args) : 0;
+    obj_set_campo(self, "Codigo", v_int(codigo));
+}
+
+/* Propriedades de instância de Sistema.Erros.*: o membro é resolvido
+   pelo nome após "::" (independe da classe estática usada na chave,
+   pois Mensagem/Pilha são herdados de Erro). */
+static void despachar_erro(const char *chave, PorsolObj *este, int argc,
+                           const PorsolValue *args, PorsolValue *out) {
+    const char *m = strchr(chave, ':');
+    m = m ? m + 2 : chave;
+    if (!strncmp(m, "set_", 4)) {
+        const char *prop = m + 4;
+        if (!strcmp(prop, "Mensagem") || !strcmp(prop, "Pilha")) {
+            obj_set_campo(este, prop, v_text(arg_texto(0, argc, args)));
+        } else if (!strcmp(prop, "Codigo")) {
+            obj_set_campo(este, prop, v_int((int64_t)arg_num(0, argc, args)));
+        }
+        *out = v_nulo();
+        return;
+    }
+    PorsolValue *v = obj_get_campo(este, m);
+    if (v) {
+        *out = *v;
+        return;
+    }
+    if (!strcmp(m, "Mensagem") || !strcmp(m, "Pilha")) {
+        *out = v_text("");
+        return;
+    }
+    if (!strcmp(m, "Codigo")) {
+        *out = v_int(0);
+        return;
+    }
+    *out = v_nulo();
 }
 
 /* ================================================================== */
@@ -1714,47 +1815,117 @@ static void despachar_estatico(const char *chave, int argc, const PorsolValue *a
         const char *caminho = arg_texto(0, argc, args);
         if (!strcmp(m, "LerTexto")) {
             char *c = ler_arquivo_todo(caminho);
-            *out = c ? v_text_move(c) : v_nulo();
+            if (c) {
+                *out = v_text_move(c);
+            } else {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível ler o arquivo '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+                *out = v_nulo();
+            }
         } else if (!strcmp(m, "EscreverTexto")) {
             FILE *f = fopen(caminho, "wb");
             if (f) {
                 fputs(arg_texto(1, argc, args), f);
                 fclose(f);
+                *out = v_nulo();
+            } else {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível gravar o arquivo '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+                *out = v_nulo();
             }
-            *out = v_nulo();
         } else if (!strcmp(m, "AdicionarTexto")) {
             FILE *f = fopen(caminho, "ab");
             if (f) {
                 fputs(arg_texto(1, argc, args), f);
                 fclose(f);
+                *out = v_nulo();
+            } else {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível adicionar ao arquivo '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+                *out = v_nulo();
             }
-            *out = v_nulo();
         } else if (!strcmp(m, "Existe")) {
             *out = v_bool(arquivo_existe(caminho));
         } else if (!strcmp(m, "Excluir")) {
-            remove(caminho);
+            if (remove(caminho) != 0) {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível excluir o arquivo '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+            }
             *out = v_nulo();
         } else if (!strcmp(m, "Copiar")) {
             char *c = ler_arquivo_todo(caminho);
-            if (c) {
-                FILE *f = fopen(arg_texto(1, argc, args), "wb");
-                if (f) { fputs(c, f); fclose(f); }
+            if (!c) {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível ler o arquivo '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+                *out = v_nulo();
+            } else {
+                const char *dest = arg_texto(1, argc, args);
+                FILE *f = fopen(dest, "wb");
+                if (f) {
+                    fputs(c, f);
+                    fclose(f);
+                    *out = v_nulo();
+                } else {
+                    char msg[4200];
+                    snprintf(msg, sizeof(msg),
+                             "Não foi possível gravar o arquivo '%s'", dest);
+                    porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+                    *out = v_nulo();
+                }
                 free(c);
             }
-            *out = v_nulo();
         } else if (!strcmp(m, "Mover")) {
-            rename(caminho, arg_texto(1, argc, args));
+            const char *dest = arg_texto(1, argc, args);
+            if (rename(caminho, dest) != 0) {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível mover '%s' para '%s'", caminho, dest);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+            }
             *out = v_nulo();
         } else if (!strcmp(m, "Tamanho")) {
             struct stat st;
-            *out = stat(caminho, &st) == 0 ? v_int((int64_t)st.st_size) : v_nulo();
+            if (stat(caminho, &st) == 0) {
+                *out = v_int((int64_t)st.st_size);
+            } else {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível obter o tamanho de '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+                *out = v_nulo();
+            }
         } else if (!strcmp(m, "Criar")) {
             FILE *f = fopen(caminho, "ab");
-            if (f) fclose(f);
-            *out = v_nulo();
+            if (f) {
+                fclose(f);
+                *out = v_nulo();
+            } else {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível criar o arquivo '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+                *out = v_nulo();
+            }
         } else if (!strcmp(m, "LerLinhas")) {
             char *c = ler_arquivo_todo(caminho);
-            if (!c) { *out = v_nulo(); return; }
+            if (!c) {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível ler o arquivo '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+                *out = v_nulo();
+                return;
+            }
             PorsolValue arr = texto_dividir_linhas(c);
             free(c);
             *out = arr;
@@ -1772,11 +1943,18 @@ static void despachar_estatico(const char *chave, int argc, const PorsolValue *a
         if (!strcmp(m, "Existe")) {
             *out = v_bool(diretorio_existe(caminho));
         } else if (!strcmp(m, "Criar")) {
+            int rc;
 #ifdef _WIN32
-            _mkdir(caminho);
+            rc = _mkdir(caminho);
 #else
-            mkdir(caminho, 0777);
+            rc = mkdir(caminho, 0777);
 #endif
+            if (rc != 0 && errno != EEXIST) {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Não foi possível criar o diretório '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+            }
             *out = v_nulo();
         } else if (!strcmp(m, "Excluir")) {
             int rec = arg_int(1, argc, args) != 0;
@@ -1810,6 +1988,14 @@ static void despachar_estatico(const char *chave, int argc, const PorsolValue *a
 #endif
             *out = v_nulo();
         } else if (!strcmp(m, "ObterArquivos") || !strcmp(m, "ObterDiretorios")) {
+            if (!diretorio_existe(caminho)) {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "Diretório não encontrado: '%s'", caminho);
+                porsol_raise_erro("Sistema.Erros.ErroIo", msg, ENOENT);
+                *out = v_nulo();
+                return;
+            }
             int count = 0;
             int somente_arquivos = !strcmp(m, "ObterArquivos");
             char **nomes = listar_diretorio(caminho, somente_arquivos, &count);
@@ -1904,7 +2090,18 @@ static void despachar_estatico(const char *chave, int argc, const PorsolValue *a
 
     /* Leitor / InformacaoArquivo — criação */
     if (!strcmp(chave, "Leitor::Abrir")) {
-        *out = leitor_novo(arg_texto(0, argc, args));
+        const char *cam = arg_texto(0, argc, args);
+        char *probe = ler_arquivo_todo(cam);
+        if (!probe) {
+            char msg[4200];
+            snprintf(msg, sizeof(msg),
+                     "Não foi possível abrir o arquivo '%s'", cam ? cam : "");
+            porsol_raise_erro("Sistema.Erros.ErroIo", msg, errno);
+            *out = v_nulo();
+        } else {
+            free(probe);
+            *out = leitor_novo(cam);
+        }
         return;
     }
     if (!strcmp(chave, "InformacaoArquivo::Abrir")) {
@@ -2210,7 +2407,15 @@ static void despachar_estatico(const char *chave, int argc, const PorsolValue *a
         } else if (!strcmp(m, "Desserializar")) {
             int ok = 0;
             PorsolValue v = json_desserializar(txt, &ok);
-            *out = ok ? v : v_nulo();
+            if (ok) {
+                *out = v;
+            } else {
+                char msg[4200];
+                snprintf(msg, sizeof(msg),
+                         "JSON inválido: '%s'", txt ? txt : "");
+                porsol_raise_erro("Sistema.Erros.ErroFormato", msg, 0);
+                *out = v_nulo();
+            }
         } else if (!strcmp(m, "SerializarFormatado")) {
             PorsolValue v = argc > 0 ? args[0] : v_nulo();
             *out = json_serializar_valor_pretty(&v);
@@ -4648,6 +4853,9 @@ void porsol_native_call(PorsolValue *out, const char *chave, int argc,
                 ctor_regex(self, argc, args);
             } else if (!strcmp(simples, "ClienteHttp")) {
                 ctor_cliente_http(self, argc, args);
+            } else if (!strncmp(simples, "Erro", 4) && self->fqn &&
+                       strstr(self->fqn, "Sistema.Erros.")) {
+                ctor_erro(self, argc, args);
             }
             /* Mutex, Cronometro, SocketTcp, ServidorTcp: estado já
              * inicializado em porsol_obj_new; construtor é no-op. */
@@ -4659,6 +4867,14 @@ void porsol_native_call(PorsolValue *out, const char *chave, int argc,
      * corresponde a um método conhecido de instância, despacha. */
     PorsolObj *self = self_obj(argc, args);
     if (self && argc >= 1) {
+        /* Exceções da stdlib: membros resolvidos pelo nome (cobre
+         * Mensagem/Pilha herdados de Erro independente da classe
+         * estática usada na chave). */
+        if (!strncmp(self->classe, "Erro", 4) && self->fqn &&
+            strstr(self->fqn, "Sistema.Erros.")) {
+            despachar_erro(chave, self, argc - 1, args + 1, out);
+            return;
+        }
         /* Heurística: métodos de instância conhecidos começam com o
          * nome simples da classe do objeto OU são chaves nativas com
          * prefixo da classe. Verificamos se o prefixo da chave bate. */

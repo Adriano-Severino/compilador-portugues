@@ -5,6 +5,66 @@ use super::tipos::{sanitizar_identificador, tipo_para_cil};
 use super::CilGenerator;
 
 impl<'a> CilGenerator<'a> {
+    /// Resolve o nome CIL da superclasse direta (sem o keyword `extends`),
+    /// usado tanto na cláusula `extends` quanto nas chamadas `base::.ctor()`.
+    ///
+    /// A raiz da hierarquia de exceções (`Erro` sem pai Por do Sol) estende
+    /// `[System.Runtime]System.Exception` — e não `System.Object` — para que
+    /// `throw`/`isinst`/dispatch de `capture` funcionem no runtime .NET.
+    /// Classes derivadas (`ErroDivisao : Erro`) já herdam `Exception`
+    /// transitivamente via a classe `Erro`.
+    fn resolver_pai_cil(&self, fqn: &str, cl: &ast::DeclaracaoClasse) -> String {
+        let pai = if let Some(ref pai_tipo) = cl.classe_pai {
+            match pai_tipo {
+                ast::Tipo::Classe(ref n) => {
+                    let pai_fqn = self.type_checker.resolver_nome_classe(n, &self.namespace_path);
+                    if pai_fqn == "objeto" || pai_fqn == "object" || pai_fqn == "System.Object" || self.type_checker.interfaces.contains_key(&pai_fqn) {
+                        "[System.Runtime]System.Object".to_string()
+                    } else {
+                        sanitizar_identificador(&pai_fqn)
+                    }
+                }
+                ast::Tipo::Aplicado { ref nome, ref args } => {
+                    let iface_fqn = self.type_checker.resolver_nome_interface(nome, &self.namespace_path);
+                    if self.type_checker.interfaces.contains_key(&iface_fqn) {
+                        "[System.Runtime]System.Object".to_string()
+                    } else {
+                        let pai_fqn = self.type_checker.resolver_nome_classe(nome, &self.namespace_path);
+                        let args_cil: Vec<String> = args.iter().map(|a| tipo_para_cil(&self.resolver_tipo(a))).collect();
+                        format!("class '{}`{}'<{}>", sanitizar_identificador(&pai_fqn), args.len(), args_cil.join(", "))
+                    }
+                }
+                _ => "[System.Runtime]System.Object".to_string(),
+            }
+        } else if let Some(ci) = self.type_checker.resolved_classes.get(fqn) {
+            if let Some(ref pai) = ci.parent_name {
+                if pai == "objeto" || pai == "object" || pai == "System.Object" {
+                    "[System.Runtime]System.Object".to_string()
+                } else {
+                    sanitizar_identificador(pai)
+                }
+            } else {
+                "[System.Runtime]System.Object".to_string()
+            }
+        } else {
+            "[System.Runtime]System.Object".to_string()
+        };
+
+        // Classes `Sistema.Erros.*` da stdlib não são emitidas neste
+        // assembly: a classe derivada herda do tipo de exceção equivalente
+        // da BCL (que já deriva de `System.Exception`).
+        if let Some(tok) = super::tipos::cil_excecao_bcl(&pai) {
+            return tok.to_string();
+        }
+
+        if pai == "[System.Runtime]System.Object"
+            && self.type_checker.classe_e_erro_ou_derivado(fqn)
+        {
+            return "[System.Runtime]System.Exception".to_string();
+        }
+        pai
+    }
+
     /// Gera a declaração de uma classe em CIL.
     pub fn generate_classe(&mut self, cl: &ast::DeclaracaoClasse, code: &mut String) {
         let fqn = if self.namespace_path.is_empty() {
@@ -39,43 +99,7 @@ impl<'a> CilGenerator<'a> {
             ""
         };
 
-        let resolved_info = self.type_checker.resolved_classes.get(&fqn);
-
-        let classe_pai_cil = if let Some(ref pai) = cl.classe_pai {
-            match pai {
-                ast::Tipo::Classe(ref n) => {
-                    let pai_fqn = self.type_checker.resolver_nome_classe(n, &self.namespace_path);
-                    if pai_fqn == "objeto" || pai_fqn == "object" || pai_fqn == "System.Object" || self.type_checker.interfaces.contains_key(&pai_fqn) {
-                        "extends [System.Runtime]System.Object".to_string()
-                    } else {
-                        format!("extends {}", sanitizar_identificador(&pai_fqn))
-                    }
-                }
-                ast::Tipo::Aplicado { ref nome, ref args } => {
-                    let iface_fqn = self.type_checker.resolver_nome_interface(nome, &self.namespace_path);
-                    if self.type_checker.interfaces.contains_key(&iface_fqn) {
-                        "extends [System.Runtime]System.Object".to_string()
-                    } else {
-                        let pai_fqn = self.type_checker.resolver_nome_classe(nome, &self.namespace_path);
-                        let args_cil: Vec<String> = args.iter().map(|a| tipo_para_cil(&self.resolver_tipo(a))).collect();
-                        format!("extends class '{}`{}'<{}>", sanitizar_identificador(&pai_fqn), args.len(), args_cil.join(", "))
-                    }
-                }
-                _ => "extends [System.Runtime]System.Object".to_string(),
-            }
-        } else if let Some(ci) = resolved_info {
-            if let Some(ref pai) = ci.parent_name {
-                if pai == "objeto" || pai == "object" || pai == "System.Object" {
-                    "extends [System.Runtime]System.Object".to_string()
-                } else {
-                    format!("extends {}", sanitizar_identificador(pai))
-                }
-            } else {
-                "extends [System.Runtime]System.Object".to_string()
-            }
-        } else {
-            "extends [System.Runtime]System.Object".to_string()
-        };
+        let classe_pai_cil = format!("extends {}", self.resolver_pai_cil(&fqn, cl));
 
         let mut all_ifaces: Vec<String> = Vec::new();
         for iface in &cl.interfaces {
@@ -179,6 +203,7 @@ impl<'a> CilGenerator<'a> {
             // Getter
             if let Some(corpo) = prop.obter.as_ref().and_then(|o| o.corpo.as_ref()) {
                 self.limpar_contexto_metodo(prop.eh_estatica);
+                self.eh_metodo_retorno = self.resolver_tipo(&prop.tipo);
                 let mut getter_body = String::new();
                 for cmd in corpo {
                     self.generate_comando(cmd, &mut getter_body);
@@ -186,6 +211,7 @@ impl<'a> CilGenerator<'a> {
                 if !getter_body.trim_end().ends_with("ret") {
                     getter_body.push_str("    ret\n");
                 }
+                self.emitir_epilogo_retorno_pendente(&mut getter_body);
                 code.push_str(&format!(
                     "  .method public hidebysig specialname instance {} get_{}() cil managed\n  {{\n    .maxstack 64\n",
                     tipo_cil,
@@ -217,6 +243,7 @@ impl<'a> CilGenerator<'a> {
                 if !setter_body.trim_end().ends_with("ret") {
                     setter_body.push_str("    ret\n");
                 }
+                self.emitir_epilogo_retorno_pendente(&mut setter_body);
                 code.push_str(&format!(
                     "  .method public hidebysig specialname instance void set_{}({} 'value') cil managed\n  {{\n    .maxstack 64\n",
                     prop_cil,
@@ -240,41 +267,7 @@ impl<'a> CilGenerator<'a> {
         // 3. Construtores
         if cl.construtores.is_empty() && !cl.eh_estatica {
             // Emite construtor padrão chamando a base
-            let base_ctor = if let Some(ref pai) = cl.classe_pai {
-                match pai {
-                    ast::Tipo::Classe(ref n) => {
-                        let pai_fqn = self.type_checker.resolver_nome_classe(n, &self.namespace_path);
-                        if pai_fqn == "objeto" || pai_fqn == "object" || pai_fqn == "System.Object" || self.type_checker.interfaces.contains_key(&pai_fqn) {
-                            "[System.Runtime]System.Object::.ctor()".to_string()
-                        } else {
-                            format!("{}::.ctor()", sanitizar_identificador(&pai_fqn))
-                        }
-                    }
-                    ast::Tipo::Aplicado { ref nome, ref args } => {
-                        let iface_fqn = self.type_checker.resolver_nome_interface(nome, &self.namespace_path);
-                        if self.type_checker.interfaces.contains_key(&iface_fqn) {
-                            "[System.Runtime]System.Object::.ctor()".to_string()
-                        } else {
-                            let pai_fqn = self.type_checker.resolver_nome_classe(nome, &self.namespace_path);
-                            let args_cil: Vec<String> = args.iter().map(|a| tipo_para_cil(&self.resolver_tipo(a))).collect();
-                            format!("class '{}`{}'<{}>::.ctor()", sanitizar_identificador(&pai_fqn), args.len(), args_cil.join(", "))
-                        }
-                    }
-                    _ => "[System.Runtime]System.Object::.ctor()".to_string(),
-                }
-            } else if let Some(ci) = self.type_checker.resolved_classes.get(&fqn) {
-                if let Some(ref pai) = ci.parent_name {
-                    if pai == "objeto" || pai == "object" || pai == "System.Object" {
-                        "[System.Runtime]System.Object::.ctor()".to_string()
-                    } else {
-                        format!("{}::.ctor()", sanitizar_identificador(pai))
-                    }
-                } else {
-                    "[System.Runtime]System.Object::.ctor()".to_string()
-                }
-            } else {
-                "[System.Runtime]System.Object::.ctor()".to_string()
-            };
+            let base_ctor = format!("{}::.ctor()", self.resolver_pai_cil(&fqn, cl));
 
             code.push_str(&format!(
                 "  .method public hidebysig specialname rtspecialname instance void .ctor() cil managed\n  {{\n    .maxstack 8\n    ldarg.0\n    call instance void {}\n    ret\n  }}\n",
@@ -329,41 +322,7 @@ impl<'a> CilGenerator<'a> {
         let args_pai_sig = tipos_args_pai_cil.join(", ");
 
         let fqn = self.classe_atual.clone().unwrap_or_default();
-        let base_class_name = if let Some(ref pai) = cl.classe_pai {
-            match pai {
-                ast::Tipo::Classe(ref n) => {
-                    let pai_fqn = self.type_checker.resolver_nome_classe(n, &self.namespace_path);
-                    if pai_fqn == "objeto" || pai_fqn == "object" || pai_fqn == "System.Object" || self.type_checker.interfaces.contains_key(&pai_fqn) {
-                        "[System.Runtime]System.Object".to_string()
-                    } else {
-                        sanitizar_identificador(&pai_fqn)
-                    }
-                }
-                ast::Tipo::Aplicado { ref nome, ref args } => {
-                    let iface_fqn = self.type_checker.resolver_nome_interface(nome, &self.namespace_path);
-                    if self.type_checker.interfaces.contains_key(&iface_fqn) {
-                        "[System.Runtime]System.Object".to_string()
-                    } else {
-                        let pai_fqn = self.type_checker.resolver_nome_classe(nome, &self.namespace_path);
-                        let args_cil: Vec<String> = args.iter().map(|a| tipo_para_cil(&self.resolver_tipo(a))).collect();
-                        format!("class '{}`{}'<{}>", sanitizar_identificador(&pai_fqn), args.len(), args_cil.join(", "))
-                    }
-                }
-                _ => "[System.Runtime]System.Object".to_string(),
-            }
-        } else if let Some(ci) = self.type_checker.resolved_classes.get(&fqn) {
-            if let Some(ref pai) = ci.parent_name {
-                if pai == "objeto" || pai == "object" || pai == "System.Object" {
-                    "[System.Runtime]System.Object".to_string()
-                } else {
-                    sanitizar_identificador(pai)
-                }
-            } else {
-                "[System.Runtime]System.Object".to_string()
-            }
-        } else {
-            "[System.Runtime]System.Object".to_string()
-        };
+        let base_class_name = self.resolver_pai_cil(&fqn, cl);
 
         body_code.push_str(&format!("    call instance void {}::.ctor({})\n", base_class_name, args_pai_sig));
 
@@ -392,6 +351,7 @@ impl<'a> CilGenerator<'a> {
         if !body_code.trim_end().ends_with("ret") {
             body_code.push_str("    ret\n");
         }
+        self.emitir_epilogo_retorno_pendente(&mut body_code);
 
         code.push_str(&format!(
             "  .method public hidebysig specialname rtspecialname instance void .ctor({}) cil managed\n  {{\n    .maxstack 64\n",
@@ -462,6 +422,11 @@ impl<'a> CilGenerator<'a> {
         let tipo_retorno = metodo.tipo_retorno.as_ref()
             .map(|t| tipo_para_cil(&self.resolver_tipo(t)))
             .unwrap_or_else(|| "void".to_string());
+        self.eh_metodo_retorno = metodo
+            .tipo_retorno
+            .as_ref()
+            .map(|t| self.resolver_tipo(t))
+            .unwrap_or(ast::Tipo::Vazio);
 
         let mut params_cil = Vec::new();
         for param in &metodo.parametros {
@@ -480,6 +445,7 @@ impl<'a> CilGenerator<'a> {
         if !body_code.trim_end().ends_with("ret") {
             body_code.push_str("    ret\n");
         }
+        self.emitir_epilogo_retorno_pendente(&mut body_code);
 
         code.push_str(&format!(
             "  .method {} hidebysig {}{}{} {}({}) cil managed\n  {{\n    .maxstack 64\n",

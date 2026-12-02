@@ -998,7 +998,7 @@ fn nativo_com_chave_invalida_e_rejeitado() {
 }
 
 #[test]
-fn codegen_rejeita_excecoes_com_erro_em_vez_de_panic() {
+fn codegen_excecoes_bytecode_e_cil_ok() {
     let programa = assert_typecheck_ok(
         r#"
 função vazio Principal() {
@@ -1016,11 +1016,22 @@ função vazio Principal() {
 
     assert!(compilador_portugues::codegen::programa_usa_excecoes(&programa));
 
+    // Bytecode suporta exceções (A.3.5): a geração deve suceder.
     let mut gerador = compilador_portugues::GeradorCodigo::new().unwrap();
     let resultado = gerador.gerar_bytecode(&programa, &verificador, "teste_excecao");
     assert!(
-        resultado.is_err(),
-        "Esperava erro de compilação para backend sem suporte a exceções"
+        resultado.is_ok(),
+        "Backend bytecode deveria gerar .pbc com exceções: {:?}",
+        resultado.err()
+    );
+
+    // CIL também suporta exceções (A.3.7): a geração deve suceder.
+    let mut gerador_cil = compilador_portugues::GeradorCodigo::new().unwrap();
+    let resultado_cil = gerador_cil.gerar_cil(&programa, &verificador, "teste_excecao");
+    assert!(
+        resultado_cil.is_ok(),
+        "Backend CIL deveria gerar .il com exceções: {:?}",
+        resultado_cil.err()
     );
 }
 
@@ -1084,3 +1095,139 @@ função vazio Principal() {
         erros
     );
 }
+
+#[test]
+fn lexer_e_parser_reconhecem_delegado_e_chamada_indireta() {
+    let toks = tokens("publico delegado Manipulador(inteiro x);");
+    assert!(toks.contains(&Token::TPublico));
+    assert!(toks.contains(&Token::TDelegado));
+
+    let programa = parse(
+        r#"
+delegado Manipulador(inteiro x);
+publico delegado inteiro Operacao<T>(T a, inteiro b);
+função Manipulador Obter() { retorne nulo; }
+função vazio Principal() {
+    (Obter())(42);
+}
+"#,
+    );
+    let delegados: Vec<&str> = programa
+        .declaracoes
+        .iter()
+        .filter_map(|d| match d {
+            Declaracao::DeclaracaoDelegado(dd) => Some(dd.nome.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delegados, vec!["Manipulador", "Operacao"]);
+
+    let tem_chamada_indireta = programa.declaracoes.iter().any(|d| match d {
+        Declaracao::DeclaracaoFuncao(f) => f.corpo.iter().any(|cmd| {
+            matches!(
+                cmd,
+                Comando::Expressao(Expressao::ChamadaIndireta(_, _))
+            )
+        }),
+        _ => false,
+    });
+    assert!(tem_chamada_indireta);
+}
+
+#[test]
+fn typecheck_aceita_delegado_conversoes_e_chamada_indireta() {
+    assert_typecheck_ok(
+        r#"
+delegado Manipulador(inteiro x);
+publico delegado inteiro Transformador(inteiro x);
+
+função vazio Imprimir(inteiro x) {
+    imprima(x);
+}
+
+classe Calc {
+    publico inteiro Base { obter; definir; }
+    publico Calc(inteiro b) { este.Base = b; }
+    publico inteiro Somar(inteiro x) { retorne este.Base + x; }
+    publico estática inteiro Dobrar(inteiro x) { retorne x * 2; }
+}
+
+classe Receptor {
+    publico Manipulador AoExecutar;
+}
+
+função inteiro Aplicar(inteiro v, Transformador op) {
+    retorne op(v);
+}
+
+função Transformador Escolher() {
+    retorne Calc.Dobrar;
+}
+
+função vazio Principal() {
+    Manipulador d1 = Imprimir;
+    Manipulador d2 = novo Manipulador(Imprimir);
+    d1(10);
+    d2.Invocar(20);
+
+    Calc c = novo Calc(5);
+    Transformador t1 = c.Somar;
+    Transformador t2 = Calc.Dobrar;
+    inteiro a = t1(3);
+    inteiro b = Aplicar(4, t2);
+    inteiro d = (Escolher())(6);
+
+    Receptor r = novo Receptor();
+    r.AoExecutar = Imprimir;
+    r.AoExecutar(a + b + d);
+}
+"#,
+    );
+}
+
+#[test]
+fn typecheck_rejeita_assinatura_incompativel_e_nulo_invalido_em_delegado() {
+    let erros_assinatura = typecheck_errors(
+        r#"
+delegado Manipulador(inteiro x);
+função vazio Errada(texto s) { imprima(s); }
+função vazio Principal() {
+    Manipulador d = Errada;
+}
+"#,
+    );
+    assert!(
+        !erros_assinatura.is_empty(),
+        "Esperava erro de compatibilidade de assinatura no delegado"
+    );
+
+    let erros_retorno = typecheck_errors(
+        r#"
+delegado inteiro Transformador(inteiro x);
+função vazio SemRetorno(inteiro x) { imprima(x); }
+função vazio Principal() {
+    Transformador t = SemRetorno;
+}
+"#,
+    );
+    assert!(
+        !erros_retorno.is_empty(),
+        "Esperava erro de tipo de retorno incompatível no delegado"
+    );
+
+    let erros_chamada = typecheck_errors(
+        r#"
+delegado Manipulador(inteiro x);
+função vazio Imprimir(inteiro x) { imprima(x); }
+função vazio Principal() {
+    Manipulador d = Imprimir;
+    d("texto");
+}
+"#,
+    );
+    assert!(
+        !erros_chamada.is_empty(),
+        "Esperava erro de tipo de argumento na invocação do delegado"
+    );
+}
+

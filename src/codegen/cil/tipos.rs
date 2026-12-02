@@ -2,6 +2,27 @@
 
 use crate::ast;
 
+/// Mapeia classes `Sistema.Erros.*` da biblioteca padrão para os tipos de
+/// exceção equivalentes da BCL .NET. A stdlib é distribuída como `.pbl`
+/// (bytecode próprio) e não é emitida no assembly CIL — os nativos lançam
+/// exceções do framework, então `capture`, `falhe` e `novo` precisam operar
+/// sobre os tipos `System.*` correspondentes. Retorna o token IL
+/// (`[Assembly]Namespace.Type`) ou `None` para classes comuns.
+pub fn cil_excecao_bcl(nome_fqn: &str) -> Option<&'static str> {
+    Some(match nome_fqn {
+        "Sistema.Erros.Erro" => "[System.Runtime]System.Exception",
+        "Sistema.Erros.ErroArgumento" => "[System.Runtime]System.ArgumentException",
+        "Sistema.Erros.ErroIndice" => "[System.Runtime]System.IndexOutOfRangeException",
+        "Sistema.Erros.ErroNulo" => "[System.Runtime]System.NullReferenceException",
+        "Sistema.Erros.ErroOperacao" | "Sistema.Erros.ErroEstado" => {
+            "[System.Runtime]System.InvalidOperationException"
+        }
+        "Sistema.Erros.ErroIo" => "[System.Runtime]System.IO.IOException",
+        "Sistema.Erros.ErroFormato" => "[System.Runtime]System.FormatException",
+        _ => return None,
+    })
+}
+
 /// Converte um tipo da linguagem Pôr do Sol em uma assinatura de tipo CIL (ECMA-335).
 pub fn tipo_para_cil(tipo: &ast::Tipo) -> String {
     match tipo {
@@ -17,6 +38,8 @@ pub fn tipo_para_cil(tipo: &ast::Tipo) -> String {
         ast::Tipo::Classe(nome) => {
             if nome == "objeto" || nome == "object" || nome == "System.Object" {
                 "object".to_string()
+            } else if let Some(tok) = cil_excecao_bcl(nome) {
+                format!("class {}", tok)
             } else {
                 let sanitized = sanitizar_identificador(nome);
                 format!("class {}", sanitized)
@@ -38,7 +61,7 @@ pub fn tipo_para_cil(tipo: &ast::Tipo) -> String {
                 tipo_para_cil(inner)
             )
         }
-        ast::Tipo::Funcao(_, _) => "object".to_string(),
+        ast::Tipo::Funcao(_, _) | ast::Tipo::Delegado(_) => "object".to_string(),
         ast::Tipo::Inferido => "object".to_string(),
     }
 }

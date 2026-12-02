@@ -115,6 +115,8 @@ pub enum Token {
     TEstatica,
     #[token("externo")]
     TExterno,
+    #[token("delegado")]
+    TDelegado,
 
     /* operadores */
     #[token("==")]

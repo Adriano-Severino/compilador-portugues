@@ -1,0 +1,79 @@
+// Exceções: tente / capture / quando / finalmente / falhe.
+// Suportado nos backends bytecode (interpretador) e llvm-ir (EH nativo via
+// invoke/landingpad + ABI __cxa_* do libc++abi).
+
+classe Erro {
+    publico texto Mensagem { obter; definir; }
+
+    publico Erro(texto mensagem) {
+        Mensagem = mensagem;
+    }
+}
+
+classe ErroDivisao : Erro {
+    publico inteiro Codigo { obter; definir; }
+
+    publico ErroDivisao(texto mensagem, inteiro codigo) : base(mensagem) {
+        Codigo = codigo;
+    }
+}
+
+função inteiro dividir(inteiro a, inteiro b) {
+    se (b == 0) {
+        falhe novo ErroDivisao("divisão por zero", 42);
+    }
+    retorne a / b;
+}
+
+função explode() {
+    falhe "boom";
+}
+
+função inteiro com_finally() {
+    tente {
+        retorne 7;
+    } finalmente {
+        imprima("finally do retorno");
+    }
+    retorne 0;
+}
+
+imprima("=== Capture por tipo com filtro ===");
+tente {
+    var q = dividir(10, 0);
+    imprima("não chega aqui: " + q);
+} capture (ErroDivisao e) quando (e.Codigo == 42) {
+    imprima("capturado divisão: " + e.Mensagem + " código " + e.Codigo);
+} capture (Erro e) {
+    imprima("capturado genérico: " + e.Mensagem);
+} finalmente {
+    imprima("finally 1 executou");
+}
+
+imprima("=== Exceção propagada de função ===");
+tente {
+    explode();
+    imprima("não chega aqui");
+} capture (Erro e) {
+    imprima("pego do método: " + e.Mensagem);
+}
+
+imprima("=== Rethrow com falhe e ===");
+tente {
+    tente {
+        falhe "erro interno";
+    } capture (Erro e) {
+        imprima("capture interno: " + e.Mensagem);
+        falhe e;
+    }
+} capture (Erro ex) {
+    imprima("capture externo: " + ex.Mensagem);
+} finalmente {
+    imprima("finally externo executou");
+}
+
+imprima("=== Retorne dentro de tente ===");
+var v = com_finally();
+imprima("retornou: " + v);
+
+imprima("=== Fim ===");

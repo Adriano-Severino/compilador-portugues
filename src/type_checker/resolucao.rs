@@ -182,6 +182,7 @@ impl<'a> VerificadorTipos<'a> {
             Declaracao::DeclaracaoClasse(c) => c.nome.clone(),
             Declaracao::DeclaracaoInterface(i) => i.nome.clone(),
             Declaracao::DeclaracaoEnum(e) => e.nome.clone(),
+            Declaracao::DeclaracaoDelegado(d) => d.nome.clone(),
             _ => "".to_string(),
         }
     }
@@ -192,6 +193,7 @@ impl<'a> VerificadorTipos<'a> {
                 let fqn_class = self.resolver_nome_classe(class_name, namespace_atual);
                 let fqn_iface = self.resolver_nome_interface(class_name, namespace_atual);
                 let fqn_enum = self.resolver_nome_enum(class_name, namespace_atual);
+                let fqn_del = self.resolver_nome_delegado(class_name, namespace_atual);
 
                 let in_extern_lib = if let Some(bib) = &self.biblioteca_externa {
                     bib.simbolos.contains_key(&fqn_class)
@@ -204,6 +206,7 @@ impl<'a> VerificadorTipos<'a> {
                     && !self.classes.contains_key(&fqn_class)
                     && !self.interfaces.contains_key(&fqn_iface)
                     && !self.enums.contains_key(&fqn_enum)
+                    && !self.delegados.contains_key(&fqn_del)
                     && !in_extern_lib
                 {
                     self.erros.push(ErroCompilador::novo(
@@ -211,6 +214,21 @@ impl<'a> VerificadorTipos<'a> {
                         format!("Tipo '{}' desconhecido para {}.", class_name, contexto),
                     ));
                 }
+            }
+            Tipo::Delegado(del_name) => {
+                let fqn_del = self.resolver_nome_delegado(del_name, namespace_atual);
+                if !self.delegados.contains_key(&fqn_del) {
+                    self.erros.push(ErroCompilador::novo(
+                        TipoErro::Semântico,
+                        format!("Tipo delegado '{}' desconhecido para {}.", del_name, contexto),
+                    ));
+                }
+            }
+            Tipo::Funcao(params, ret) => {
+                for p in params {
+                    self.validar_tipo_conhecido(p, namespace_atual, contexto.clone());
+                }
+                self.validar_tipo_conhecido(ret, namespace_atual, contexto);
             }
             Tipo::Lista(inner) => {
                 self.validar_tipo_conhecido(inner, namespace_atual, contexto);
@@ -249,6 +267,41 @@ impl<'a> VerificadorTipos<'a> {
             return nome.to_string();
         }
         nome.to_string()
+    }
+
+    pub fn resolver_nome_delegado(&self, nome: &str, namespace_atual: &str) -> String {
+        if nome.contains('.') {
+            return nome.to_string();
+        }
+        if !namespace_atual.is_empty() {
+            let fqn = format!("{}.{}", namespace_atual, nome);
+            if self.delegados.contains_key(&fqn) {
+                return fqn;
+            }
+        }
+        for using_path in &self.usings {
+            let fqn = format!("{}.{}", using_path, nome);
+            if self.delegados.contains_key(&fqn) {
+                return fqn;
+            }
+        }
+        if self.delegados.contains_key(nome) {
+            return nome.to_string();
+        }
+        nome.to_string()
+    }
+
+    /// Retorna `(parametros_normalizados, retorno_normalizado)` de um delegado registrado.
+    pub fn assinatura_delegado(&self, fqn: &str) -> Option<(Vec<Tipo>, Tipo)> {
+        let decl = self.delegados.get(fqn)?;
+        let ns = self.get_namespace_from_full_name(fqn);
+        let params = decl
+            .parametros
+            .iter()
+            .map(|p| self.normalize_tipo_ro(&p.tipo, &ns).0)
+            .collect();
+        let ret = self.normalize_tipo_ro(&decl.tipo_retorno, &ns).0;
+        Some((params, ret))
     }
 
     pub fn is_member_of_class(&self, class_name: &str, member_name: &str) -> bool {

@@ -63,6 +63,15 @@ i8 *porsol_obj_new(const char *fqn);
 void porsol_native_call(PorsolValue *out, const char *chave, int argc,
                         const PorsolValue *args);
 
+/* Exceções capturáveis (Sistema.Erros): nativos que falham registram
+   uma exceção pendente; o backend LLVM a consome com porsol_take_exc
+   após a chamada e a lança via __cxa_throw. porsol_obj_is_a implementa
+   o teste de tipo de `capture` por FQN (com hierarquia Erro* → Erro). */
+void porsol_raise_erro(const char *fqn, const char *mensagem, int codigo);
+unsigned long long porsol_obj_sizeof(void);
+void *porsol_take_exc(void);
+int porsol_obj_is_a(void *obj, const char *base_fqn);
+
 /* Utilitários expostos para o backend/ testes. */
 char *porsol_strdup(const char *s);
 int porsol_utf8_len(const char *s);

@@ -29,6 +29,7 @@ impl<'a> VerificadorTipos<'a> {
         match t {
             Generico(nome) => subst.get(nome).cloned().unwrap_or_else(|| t.clone()),
             Classe(nome) => subst.get(nome).cloned().unwrap_or_else(|| t.clone()),
+            Delegado(nome) => subst.get(nome).cloned().unwrap_or_else(|| t.clone()),
             Lista(inner) => Lista(Box::new(self.substitute_generics_in_tipo_recursive(
                 inner,
                 subst,

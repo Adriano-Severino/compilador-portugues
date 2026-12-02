@@ -195,6 +195,11 @@ impl<'a> VerificadorTipos<'a> {
                     let eh_stdlib = self.eh_classe_stdlib(&fqn);
 
                     if !metodo.eh_abstrato && !is_nativo && !eh_stdlib {
+                        let prev_ret = self.retorno_atual.take();
+                        self.retorno_atual = metodo
+                            .tipo_retorno
+                            .as_ref()
+                            .map(|r| self.normalize_tipo_ro(r, namespace_atual).0);
                         for comando in &metodo.corpo {
                             self.verificar_comando(
                                 comando,
@@ -203,6 +208,7 @@ impl<'a> VerificadorTipos<'a> {
                                 &mut metodo_vars,
                             );
                         }
+                        self.retorno_atual = prev_ret;
                     }
                 }
                 self.generic_scope.pop();
@@ -247,17 +253,73 @@ impl<'a> VerificadorTipos<'a> {
                 }
 
                 let mut func_vars = escopo_vars.clone();
+                let params_gen: std::collections::HashSet<String> =
+                    funcao.generic_params.iter().cloned().collect();
+                self.generic_scope.push(params_gen);
+
+                if let Some(ret) = &funcao.tipo_retorno {
+                    let (ret_norm, mut errs) = self.normalize_tipo_ro(ret, namespace_atual);
+                    self.erros.append(&mut errs);
+                    self.validar_tipo_conhecido(
+                        &ret_norm,
+                        namespace_atual,
+                        format!("o tipo de retorno da função '{}'", funcao.nome),
+                    );
+                }
+
                 for param in &funcao.parametros {
-                    func_vars.insert(param.nome.clone(), param.tipo.clone());
+                    let (param_norm, mut errs) =
+                        self.normalize_tipo_ro(&param.tipo, namespace_atual);
+                    self.erros.append(&mut errs);
+                    self.validar_tipo_conhecido(
+                        &param_norm,
+                        namespace_atual,
+                        format!("o parâmetro '{}' da função '{}'", param.nome, funcao.nome),
+                    );
+                    func_vars.insert(param.nome.clone(), param_norm);
                 }
 
                 let eh_stdlib = self.stdlib_namespaces.contains(namespace_atual);
 
                 if !is_nativo && !eh_stdlib {
+                    let prev_ret = self.retorno_atual.take();
+                    self.retorno_atual = funcao
+                        .tipo_retorno
+                        .as_ref()
+                        .map(|r| self.normalize_tipo_ro(r, namespace_atual).0);
                     for comando in &funcao.corpo {
                         self.verificar_comando(comando, namespace_atual, None, &mut func_vars);
                     }
+                    self.retorno_atual = prev_ret;
                 }
+                self.generic_scope.pop();
+            }
+            Declaracao::DeclaracaoDelegado(delegado) => {
+                let params_gen: std::collections::HashSet<String> =
+                    delegado.generic_params.iter().cloned().collect();
+                self.generic_scope.push(params_gen);
+
+                let (ret_norm, mut errs) =
+                    self.normalize_tipo_ro(&delegado.tipo_retorno, namespace_atual);
+                self.erros.append(&mut errs);
+                self.validar_tipo_conhecido(
+                    &ret_norm,
+                    namespace_atual,
+                    format!("o tipo de retorno do delegado '{}'", delegado.nome),
+                );
+
+                for param in &delegado.parametros {
+                    let (param_norm, mut errs) =
+                        self.normalize_tipo_ro(&param.tipo, namespace_atual);
+                    self.erros.append(&mut errs);
+                    self.validar_tipo_conhecido(
+                        &param_norm,
+                        namespace_atual,
+                        format!("o parâmetro '{}' do delegado '{}'", param.nome, delegado.nome),
+                    );
+                }
+
+                self.generic_scope.pop();
             }
             Declaracao::Comando(cmd) => {
                 self.verificar_comando(cmd, namespace_atual, None, escopo_vars);

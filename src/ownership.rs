@@ -458,6 +458,13 @@ impl AnalisadorOwnership {
                 }
             }
 
+            Expressao::ChamadaIndireta(alvo, args) => {
+                self.analisar_expressao(alvo);
+                for arg in args {
+                    self.analisar_expressao(arg);
+                }
+            }
+
             Expressao::Aritmetica(_, esq, dir) => {
                 self.analisar_expressao(esq);
                 self.analisar_expressao(dir);

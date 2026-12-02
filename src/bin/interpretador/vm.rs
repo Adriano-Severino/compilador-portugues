@@ -21,6 +21,17 @@ use compilador_portugues::jit::CraneliftJit;
 use crate::tipos::*;
 use crate::util::*;
 
+/// Resultado do unwind de exceção/retorno dentro de `run`.
+enum FluxoExcecao {
+    /// Um handler local capturou o fluxo; `self.ip` aponta para a
+    /// continuação (dispatch de capture ou bloco finally).
+    Capturada,
+    /// Nenhum handler restou; o frame terminou (`excecao_pendente`
+    /// preenchido no caso de exceção, valor de retorno na pilha no
+    /// caso de retorno).
+    Encerrado,
+}
+
 impl VM {
     pub(crate) async fn executar_funcao(
         &mut self,
@@ -57,6 +68,10 @@ impl VM {
             task_counter: self.task_counter.clone(),
             tasks: self.tasks.clone(),
             call_stack: self.call_stack.clone(),
+            handlers: Vec::new(),
+            pendentes: std::collections::HashMap::new(),
+            excecao_pendente: None,
+            excecao_para_lancar: None,
         };
 
         // Mapear parâmetros
@@ -86,6 +101,9 @@ impl VM {
         }
 
         result?;
+        if let Some(exc) = child.excecao_pendente.take() {
+            self.excecao_para_lancar = Some(exc);
+        }
         Ok(child.pilha.pop())
     }
 
@@ -106,6 +124,10 @@ impl VM {
             task_counter: Arc::new(Mutex::new(0)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             call_stack: Vec::new(),
+            handlers: Vec::new(),
+            pendentes: std::collections::HashMap::new(),
+            excecao_pendente: None,
+            excecao_para_lancar: None,
         }
     }
 
@@ -114,6 +136,14 @@ impl VM {
     // O laço principal de execução da VM.
     pub(crate) async fn run(&mut self) -> Result<(), String> {
         while self.ip < self.bytecode.len() {
+            // Exceção propagada de uma VM filha: tenta capturá-la nos
+            // handlers deste frame antes de executar a próxima instrução.
+            if let Some(exc) = self.excecao_para_lancar.take() {
+                match self.lancar_excecao(exc)? {
+                    FluxoExcecao::Capturada => continue,
+                    FluxoExcecao::Encerrado => return Ok(()),
+                }
+            }
             let instrucao_str = self.bytecode[self.ip].clone();
             // Divide a instrução em partes (ex: "LOAD_CONST_INT", "42")
             let partes: Vec<&str> = instrucao_str.split_whitespace().collect();
@@ -839,6 +869,17 @@ impl VM {
                                 ));
                             }
                         }
+                        Valor::Excecao { tipo, mensagem } => match *nome_propriedade {
+                            "Mensagem" => self.pilha.push(Valor::Texto(mensagem.clone())),
+                            "Tipo" => self.pilha.push(Valor::Texto(tipo.clone())),
+                            "Pilha" => self.pilha.push(Valor::Texto(String::new())),
+                            _ => {
+                                return Err(format!(
+                                    "GET_PROPERTY '{}' não existe em exceção",
+                                    nome_propriedade
+                                ));
+                            }
+                        },
                         _ => {
                             eprintln!("DEBUG: GET_PROPERTY {} falhou no ip = {}, codigo = {}, objeto era: {:?}", nome_propriedade, self.ip, self.code_id, objeto);
                             return Err("GET_PROPERTY requer um objeto".to_string());
@@ -992,6 +1033,9 @@ impl VM {
                         temp_vm.debug = self.debug.clone();
                         temp_vm.code_id = format!("expr-default:{}", nome_var);
                         Box::pin(temp_vm.run()).await?;
+                        if let Some(exc) = temp_vm.excecao_pendente.take() {
+                            self.excecao_para_lancar = Some(exc);
+                        }
                         let valor = temp_vm.pilha.pop().unwrap_or(Valor::Nulo);
                         self.variaveis.insert(nome_var.to_string(), valor);
                     }
@@ -1036,6 +1080,10 @@ impl VM {
                                             task_counter: self.task_counter.clone(),
                                             tasks: self.tasks.clone(),
                                             call_stack: Vec::new(),
+            handlers: Vec::new(),
+            pendentes: std::collections::HashMap::new(),
+            excecao_pendente: None,
+            excecao_para_lancar: None,
                                         };
                                         constructor_vm
                                             .variaveis
@@ -1050,6 +1098,9 @@ impl VM {
                                             }
                                         }
                                         Box::pin(constructor_vm.run()).await?;
+                                        if let Some(exc) = constructor_vm.excecao_pendente.take() {
+                                            self.excecao_para_lancar = Some(exc);
+                                        }
                                     }
                                 }
                             }
@@ -1111,38 +1162,121 @@ impl VM {
                         }
                         _ => {}
                     }
-                    // procura função
-                    let func = self
-                        .functions
-                        .get(*nome)
-                        .ok_or_else(|| format!("Função \"{}\" não definida", nome))?
-                        .clone();
+                    let retorno = self.executar_funcao_por_nome(nome, args).await?;
+                    self.pilha.push(retorno);
+                }
 
-                    // cria ambiente local: parametros -> argumentos
-                    let mut vars = HashMap::new();
-                    for (i, p) in func.parametros.iter().enumerate() {
-                        let val = args.get(i).cloned().unwrap_or(Valor::Nulo);
-                        vars.insert(p.clone(), val);
+                "MAKE_FUNC_DELEGATE" => {
+                    let nome = partes
+                        .get(1)
+                        .ok_or("MAKE_FUNC_DELEGATE requer nome da função")?
+                        .to_string();
+                    self.pilha.push(Valor::Delegado {
+                        nome_funcao: nome,
+                        classe: None,
+                        alvo: None,
+                    });
+                }
+
+                "MAKE_STATIC_DELEGATE" => {
+                    let classe = partes
+                        .get(1)
+                        .ok_or("MAKE_STATIC_DELEGATE requer nome da classe")?
+                        .to_string();
+                    let metodo = partes
+                        .get(2)
+                        .ok_or("MAKE_STATIC_DELEGATE requer nome do método")?
+                        .to_string();
+                    self.pilha.push(Valor::Delegado {
+                        nome_funcao: metodo,
+                        classe: Some(classe),
+                        alvo: None,
+                    });
+                }
+
+                "MAKE_INSTANCE_DELEGATE" => {
+                    let metodo = partes
+                        .get(1)
+                        .ok_or("MAKE_INSTANCE_DELEGATE requer nome do método")?
+                        .to_string();
+                    let alvo = self
+                        .pilha
+                        .pop()
+                        .ok_or("Pilha vazia para alvo em MAKE_INSTANCE_DELEGATE")?;
+                    if matches!(alvo, Valor::Nulo) {
+                        let msg = "EXC|Sistema.Erros.ErroNulo|Referência nula ao vincular método de instância a delegado.".to_string();
+                        if let Some(fluxo) = self.lancar_erro_nativo(msg.clone())? {
+                            match fluxo {
+                                FluxoExcecao::Capturada => continue,
+                                FluxoExcecao::Encerrado => return Ok(()),
+                            }
+                        }
+                        return Err(msg);
                     }
+                    self.pilha.push(Valor::Delegado {
+                        nome_funcao: metodo,
+                        classe: None,
+                        alvo: Some(Box::new(alvo)),
+                    });
+                }
 
-                    // executa corpo em mini-VM
-                    let mut vm = VM {
-                        pilha: Vec::new(),
-                        variaveis: vars,
-                        bytecode: func.corpo,
-                        ip: 0,
-                        classes: self.classes.clone(),
-                        functions: self.functions.clone(),
-                        loaded_modules: self.loaded_modules.clone(),
-                        base_dir: self.base_dir.clone(),
-                        debug: self.debug.clone(),
-                        code_id: format!("func:{}", func.nome),
-                        task_counter: self.task_counter.clone(),
-                        tasks: self.tasks.clone(),
-                        call_stack: Vec::new(),
+                "CALL_DELEGATE" => {
+                    let nargs = partes
+                        .get(1)
+                        .ok_or("CALL_DELEGATE requer número de argumentos")?
+                        .parse::<usize>()
+                        .map_err(|e| format!("Número inválido de argumentos em CALL_DELEGATE: {}", e))?;
+                    if self.pilha.len() < nargs + 1 {
+                        return Err("Pilha insuficiente para CALL_DELEGATE".into());
+                    }
+                    let args = if nargs > 0 {
+                        self.pilha.split_off(self.pilha.len() - nargs)
+                    } else {
+                        Vec::new()
                     };
-                    Box::pin(vm.run()).await?;
-                    self.pilha.push(vm.pilha.pop().unwrap_or(Valor::Nulo));
+                    let delegado = self
+                        .pilha
+                        .pop()
+                        .ok_or("Pilha vazia para delegado em CALL_DELEGATE")?;
+                    match delegado {
+                        Valor::Nulo => {
+                            let msg = "EXC|Sistema.Erros.ErroNulo|Tentativa de invocar um delegado nulo.".to_string();
+                            if let Some(fluxo) = self.lancar_erro_nativo(msg.clone())? {
+                                match fluxo {
+                                    FluxoExcecao::Capturada => continue,
+                                    FluxoExcecao::Encerrado => return Ok(()),
+                                }
+                            }
+                            return Err(msg);
+                        }
+                        Valor::Delegado {
+                            nome_funcao,
+                            classe,
+                            alvo,
+                        } => {
+                            let retorno = if let Some(mut obj) = alvo {
+                                crate::objetos::chamar_metodo(self, &mut obj, &nome_funcao, args)
+                                    .await?
+                            } else if let Some(cls) = classe {
+                                crate::objetos::chamar_metodo_estatico(
+                                    self,
+                                    &cls,
+                                    &nome_funcao,
+                                    args,
+                                )
+                                .await?
+                            } else {
+                                self.executar_funcao_por_nome(&nome_funcao, args).await?
+                            };
+                            self.pilha.push(retorno);
+                        }
+                        outro => {
+                            return Err(format!(
+                                "Valor '{}' não é um delegado invocável.",
+                                outro
+                            ));
+                        }
+                    }
                 }
 
                 // === CHAMADAS NATIVAS (via atributo [Nativo("chave")]) ===
@@ -1163,7 +1297,18 @@ impl VM {
                         );
                     }
                     let args = self.pilha.split_off(self.pilha.len() - nargs);
-                    let resultado = despachar_nativo_estatico(&chave, args)?;
+                    let resultado = match despachar_nativo_estatico(&chave, args) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Some(fluxo) = self.lancar_erro_nativo(e.clone())? {
+                                match fluxo {
+                                    FluxoExcecao::Capturada => continue,
+                                    FluxoExcecao::Encerrado => return Ok(()),
+                                }
+                            }
+                            return Err(e);
+                        }
+                    };
                     self.pilha.push(resultado);
                 }
 
@@ -1183,7 +1328,18 @@ impl VM {
                         .pilha
                         .pop()
                         .ok_or("Pilha vazia para 'este' em CALL_NATIVE")?;
-                    let resultado = despachar_nativo_instancia(&chave, este_val, args)?;
+                    let resultado = match despachar_nativo_instancia(&chave, este_val, args) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Some(fluxo) = self.lancar_erro_nativo(e.clone())? {
+                                match fluxo {
+                                    FluxoExcecao::Capturada => continue,
+                                    FluxoExcecao::Encerrado => return Ok(()),
+                                }
+                            }
+                            return Err(e);
+                        }
+                    };
                     self.pilha.push(resultado);
                 }
 
@@ -1230,6 +1386,12 @@ impl VM {
                                 self.pilha.push(val);
                             }
                             TaskStatus::Failed(msg) => {
+                                if let Some(fluxo) = self.lancar_erro_nativo(msg.clone())? {
+                                    match fluxo {
+                                        FluxoExcecao::Capturada => continue,
+                                        FluxoExcecao::Encerrado => return Ok(()),
+                                    }
+                                }
                                 return Err(format!("Task<{}> falhou: {}", id, msg));
                             }
                             TaskStatus::Pending | TaskStatus::Running => {
@@ -1249,6 +1411,12 @@ impl VM {
                                         TaskStatus::Failed(msg) => {
                                             let msg = msg.clone();
                                             drop(tasks_map);
+                                            if let Some(fluxo) = self.lancar_erro_nativo(msg.clone())? {
+                                                match fluxo {
+                                                    FluxoExcecao::Capturada => continue,
+                                                    FluxoExcecao::Encerrado => return Ok(()),
+                                                }
+                                            }
                                             return Err(format!("Task<{}> falhou: {}", id, msg));
                                         }
                                         _ => {
@@ -1324,6 +1492,123 @@ impl VM {
                     }
                 }
 
+                // === EXCEÇÕES (tente/capture/finalmente/falhe) ===
+                // TRY_BEGIN <fim> <dispatch> <finally>
+                // Registra a região protegida [ip_atual, fim). Os endereços
+                // de dispatch e finally são preenchidos pelo codegen.
+                "TRY_BEGIN" => {
+                    let fim: usize = partes
+                        .get(1)
+                        .ok_or("TRY_BEGIN requer fim")?
+                        .parse()
+                        .map_err(|_| "fim inválido em TRY_BEGIN".to_string())?;
+                    let dispatch: usize = partes
+                        .get(2)
+                        .ok_or("TRY_BEGIN requer dispatch")?
+                        .parse()
+                        .map_err(|_| "dispatch inválido em TRY_BEGIN".to_string())?;
+                    let finally_ip: usize = partes
+                        .get(3)
+                        .ok_or("TRY_BEGIN requer finally")?
+                        .parse()
+                        .map_err(|_| "finally inválido em TRY_BEGIN".to_string())?;
+                    for alvo in [fim, dispatch, finally_ip] {
+                        if alvo > self.bytecode.len() {
+                            return Err(format!(
+                                "Endereço fora dos limites em TRY_BEGIN: {} >= {}",
+                                alvo,
+                                self.bytecode.len()
+                            ));
+                        }
+                    }
+                    self.handlers.push(HandlerFrame {
+                        // O id é o IP do bloco finally: único por 'tente' e
+                        // usado como chave dos pendentes e do FIM_FINALLY.
+                        id: finally_ip,
+                        inicio: self.ip,
+                        fim,
+                        dispatch,
+                        finally_ip,
+                        pilha_len: self.pilha.len(),
+                        fase: FaseHandler::Protegido,
+                    });
+                }
+
+                // TRY_END — fim da região protegida no fluxo normal.
+                // O handler é removido; o 'finalmente' (se houver) executa
+                // sem handler próprio, então exceções nele propagam para fora.
+                "TRY_END" => {
+                    self.handlers.pop();
+                }
+
+                // EXCEPTION_IS <tipo> — substitui o topo da pilha pela
+                // verificação de compatibilidade com o tipo de capture.
+                // "*" captura qualquer exceção.
+                "EXCEPTION_IS" => {
+                    let tipo = partes
+                        .get(1)
+                        .ok_or("EXCEPTION_IS requer tipo")?
+                        .to_string();
+                    let valor = self
+                        .pilha
+                        .pop()
+                        .ok_or("Pilha vazia para EXCEPTION_IS")?;
+                    let compativel = self.excecao_compativel(&tipo, &valor);
+                    self.pilha.push(Valor::Booleano(compativel));
+                }
+
+                // THROW — lança a exceção do topo da pilha (texto vira Erro).
+                "THROW" => {
+                    let valor = self.pilha.pop().ok_or("Pilha vazia para THROW")?;
+                    match self.lancar_excecao(valor)? {
+                        FluxoExcecao::Capturada => {}
+                        FluxoExcecao::Encerrado => return Ok(()),
+                    }
+                }
+
+                // RETURN_UNWIND — 'retorne' ciente de finally: executa os
+                // blocos 'finalmente' pendentes antes de retornar.
+                "RETURN_UNWIND" => {
+                    let valor = self
+                        .pilha
+                        .pop()
+                        .ok_or("Pilha vazia para RETURN_UNWIND")?;
+                    match self.continuar_retorno(valor)? {
+                        FluxoExcecao::Capturada => {}
+                        FluxoExcecao::Encerrado => return Ok(()),
+                    }
+                }
+
+                // FIM_FINALLY <id> — fim do bloco finally. Remove o handler
+                // da captura (se ainda estiver na pilha de handlers) e
+                // consome a pendência associada: retorno continua o unwind
+                // de retorno, exceção é relançada.
+                "FIM_FINALLY" => {
+                    let id: usize = partes
+                        .get(1)
+                        .ok_or("FIM_FINALLY requer id")?
+                        .parse()
+                        .map_err(|_| "id inválido em FIM_FINALLY".to_string())?;
+                    if self.handlers.last().map(|h| h.id) == Some(id) {
+                        self.handlers.pop();
+                    }
+                    match self.pendentes.remove(&id) {
+                        None => {}
+                        Some(Pendente::Excecao(exc)) => {
+                            match self.lancar_excecao(exc)? {
+                                FluxoExcecao::Capturada => {}
+                                FluxoExcecao::Encerrado => return Ok(()),
+                            }
+                        }
+                        Some(Pendente::Retorno(valor)) => {
+                            match self.continuar_retorno(valor)? {
+                                FluxoExcecao::Capturada => {}
+                                FluxoExcecao::Encerrado => return Ok(()),
+                            }
+                        }
+                    }
+                }
+
                 // Ignora comentários ou linhas vazias
                 op if op.starts_with(';') || op.is_empty() => {}
                 _ => {
@@ -1335,9 +1620,161 @@ impl VM {
         Ok(())
     }
 
+    /// Verifica se `valor` (exceção lançada) corresponde ao tipo de
+    /// `capture`. `"*"` captura qualquer exceção. A exceção embutida
+    /// (`Valor::Excecao` com tipo `"Erro"`, criada por `falhe "texto"`)
+    /// corresponde a `Erro` e a nomes terminados em `.Erro`; exceções com
+    /// tipo qualificado (`Sistema.Erros.*`) e instâncias de classe são
+    /// comparadas percorrendo a cadeia de herança registrada na VM.
+    fn excecao_compativel(&self, tipo: &str, valor: &Valor) -> bool {
+        if tipo == "*" || tipo.is_empty() {
+            return true;
+        }
+        let classe = match valor {
+            Valor::Excecao { tipo: t, .. } => {
+                // Exceção embutida legada (`falhe "texto"`): só casa com
+                // capturas de `Erro`/`*.Erro`, nunca com subtipos.
+                if !t.contains('.') {
+                    return tipo == "Erro" || tipo.rsplit('.').next() == Some("Erro");
+                }
+                t.clone()
+            }
+            Valor::Objeto { nome_classe, .. } => nome_classe.clone(),
+            _ => return false,
+        };
+        let mut atual = Some(classe);
+        let mut visitados = HashSet::new();
+        while let Some(cls) = atual {
+            if cls == tipo {
+                return true;
+            }
+            if !visitados.insert(cls.clone()) {
+                return false;
+            }
+            atual = self
+                .classes
+                .get(&cls)
+                .and_then(|c| c.nome_classe_pai.clone());
+        }
+        false
+    }
+
+    /// Converte um `Err` de chamada nativa em exceção capturável quando o
+    /// payload codifica uma exceção da stdlib (`EXC|<fqn>|<mensagem>`).
+    /// Retorna `Ok(Some(fluxo))` se a exceção foi lançada e tratada por um
+    /// `capture`, `Ok(None)` se o erro deve propagar como fatal.
+    async fn executar_funcao_por_nome(
+        &mut self,
+        nome: &str,
+        args: Vec<Valor>,
+    ) -> Result<Valor, String> {
+        let func = self
+            .functions
+            .get(nome)
+            .ok_or_else(|| format!("Função \"{}\" não definida", nome))?
+            .clone();
+        Ok(self
+            .executar_funcao(&func, args, None)
+            .await?
+            .unwrap_or(Valor::Nulo))
+    }
+
+    fn lancar_erro_nativo(
+        &mut self,
+        erro: String,
+    ) -> Result<Option<FluxoExcecao>, String> {
+        let Some((fqn, mensagem)) = crate::carregador::decodificar_erro_excecao(&erro) else {
+            return Ok(None);
+        };
+        let exc = crate::carregador::objeto_excecao_stdlib(&fqn, vec![Valor::Texto(mensagem)]);
+        self.lancar_excecao(exc).map(Some)
+    }
+
+    /// Desfaz a pilha e os handlers até encontrar um `tente` que capture
+    /// `valor`, ou encerra o frame marcando `excecao_pendente`.
+    ///
+    /// `throw_ip` é o IP do ponto de lançamento (a instrução que lançou
+    /// ou chamou a VM filha), usado para saber se o handler está na
+    /// região protegida. Handlers em fase `Captura` capturam qualquer
+    /// lançamento dentro de seus captures/finally apenas para executar
+    /// o próprio `finalmente` — nunca para re-capturar.
+    fn lancar_excecao(&mut self, valor: Valor) -> Result<FluxoExcecao, String> {
+        let exc = match valor {
+            Valor::Texto(s) => Valor::Excecao {
+                tipo: "Erro".to_string(),
+                mensagem: s,
+            },
+            v @ (Valor::Excecao { .. } | Valor::Objeto { .. }) => v,
+            outro => {
+                return Err(format!(
+                    "'falhe' requer texto ou objeto de exceção; recebido {}",
+                    outro
+                ))
+            }
+        };
+        // O IP já avançou além da instrução de lançamento/chamada.
+        let throw_ip = self.ip.saturating_sub(1);
+        loop {
+            let pos = self.handlers.iter().rposition(|h| match h.fase {
+                FaseHandler::Protegido => h.inicio <= throw_ip && throw_ip < h.fim,
+                FaseHandler::Captura => true,
+            });
+            let Some(pos) = pos else {
+                self.excecao_pendente = Some(exc);
+                return Ok(FluxoExcecao::Encerrado);
+            };
+            let h = self.handlers[pos].clone();
+            if h.fase == FaseHandler::Protegido && h.dispatch != 0 {
+                // Vai para o dispatch de captures mantendo o handler em
+                // fase Captura: exceções dentro dos captures ainda
+                // executam o 'finalmente' deste 'tente'.
+                self.handlers.truncate(pos + 1);
+                self.handlers[pos].fase = FaseHandler::Captura;
+                self.pilha.truncate(h.pilha_len);
+                self.pilha.push(exc);
+                self.ip = h.dispatch;
+                return Ok(FluxoExcecao::Capturada);
+            }
+            // Sem dispatch (ou handler já em captura): remove o handler e
+            // todos os mais internos, e executa o 'finalmente' se houver.
+            self.handlers.remove(pos);
+            self.handlers.truncate(pos);
+            self.pilha.truncate(h.pilha_len);
+            if h.finally_ip != 0 {
+                self.pendentes.insert(h.id, Pendente::Excecao(exc.clone()));
+                self.ip = h.finally_ip;
+                return Ok(FluxoExcecao::Capturada);
+            }
+        }
+    }
+
+    /// Continua o unwind de um `retorne`: executa o 'finalmente' do
+    /// handler mais interno que possua um, ou encerra o frame com o
+    /// valor de retorno de volta na pilha.
+    fn continuar_retorno(&mut self, valor: Valor) -> Result<FluxoExcecao, String> {
+        let pos = self.handlers.iter().rposition(|h| h.finally_ip != 0);
+        match pos {
+            Some(pos) => {
+                let h = self.handlers.remove(pos);
+                self.handlers.truncate(pos);
+                self.pilha.truncate(h.pilha_len);
+                self.pendentes.insert(h.id, Pendente::Retorno(valor));
+                self.ip = h.finally_ip;
+                Ok(FluxoExcecao::Capturada)
+            }
+            None => {
+                self.pilha.push(valor);
+                Ok(FluxoExcecao::Encerrado)
+            }
+        }
+    }
+
     pub(crate) async fn executar_codigo_global(&mut self) -> Result<(), String> {
-        // Filtra o bytecode para obter apenas as instruções globais
-        let mut codigo_global = Vec::new();
+        // Filtra o bytecode para obter apenas as instruções globais,
+        // preservando o índice original de cada instrução para remapear
+        // os operandos de salto (JUMP/TRY_BEGIN/FIM_FINALLY), que são
+        // emitidos como posições no arquivo .pbc completo.
+        let mut itens: Vec<(usize, String)> = Vec::new();
         let mut i = 0;
         while i < self.bytecode.len() {
             let instrucao = &self.bytecode[i];
@@ -1370,13 +1807,74 @@ impl VM {
                 let tamanho: usize = tamanho_str.parse().unwrap_or(0);
                 i = i.saturating_add(tamanho).saturating_add(1);
             } else {
-                codigo_global.push(instrucao.clone());
+                itens.push((i, instrucao.clone()));
                 i += 1;
             }
         }
 
-        if codigo_global.is_empty() {
+        if itens.is_empty() {
             return Ok(());
+        }
+
+        // Mapa índice-no-arquivo -> índice-no-stream-global.
+        let mapa: HashMap<usize, usize> = itens
+            .iter()
+            .enumerate()
+            .map(|(novo, (velho, _))| (*velho, novo))
+            .collect();
+        let remapear = |alvo: usize| -> usize {
+            if alvo == 0 {
+                0
+            } else {
+                mapa.get(&alvo).copied().unwrap_or(alvo)
+            }
+        };
+
+        let mut codigo_global: Vec<String> = Vec::with_capacity(itens.len());
+        for (_, instrucao) in itens {
+            let op = instrucao
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            match op.as_str() {
+                "JUMP" | "JUMP_IF_FALSE" => {
+                    let alvo = instrucao
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse::<usize>().ok());
+                    match alvo {
+                        Some(a) => codigo_global.push(format!("{} {}", op, remapear(a))),
+                        None => codigo_global.push(instrucao),
+                    }
+                }
+                "TRY_BEGIN" => {
+                    let mut nums = instrucao
+                        .split_whitespace()
+                        .skip(1)
+                        .filter_map(|s| s.parse::<usize>().ok());
+                    let fim = nums.next().unwrap_or(0);
+                    let disp = nums.next().unwrap_or(0);
+                    let fin = nums.next().unwrap_or(0);
+                    codigo_global.push(format!(
+                        "TRY_BEGIN {} {} {}",
+                        remapear(fim),
+                        remapear(disp),
+                        remapear(fin)
+                    ));
+                }
+                "FIM_FINALLY" => {
+                    let id = instrucao
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse::<usize>().ok());
+                    match id {
+                        Some(i) => codigo_global.push(format!("FIM_FINALLY {}", remapear(i))),
+                        None => codigo_global.push(instrucao),
+                    }
+                }
+                _ => codigo_global.push(instrucao),
+            }
         }
 
         // Executa o código global em uma nova VM para não interferir com o escopo principal
@@ -1392,11 +1890,22 @@ impl VM {
             debug: self.debug.clone(),
             code_id: "global:init".to_string(),
             call_stack: self.call_stack.clone(),
+            handlers: Vec::new(),
+            pendentes: std::collections::HashMap::new(),
+            excecao_pendente: None,
+            excecao_para_lancar: None,
             task_counter: self.task_counter.clone(),
             tasks: self.tasks.clone(),
         };
 
-        vm_global.run().await
+        let resultado = vm_global.run().await;
+        if let Some(exc) = vm_global.excecao_pendente.take() {
+            // O código global roda fora do laço deste frame: não há
+            // dispatch local, então a exceção fica pendente para o
+            // chamador reportar como não capturada.
+            self.excecao_pendente = Some(exc);
+        }
+        resultado
     }
 
     pub(crate) fn run_apenas_inicializadores(&mut self) -> Result<(), String> {

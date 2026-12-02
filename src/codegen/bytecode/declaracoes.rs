@@ -14,8 +14,21 @@ impl<'a> BytecodeGenerator<'a> {
                 ctor.corpo.clone(),
             ))],
         };
+        let ctor_var_tipos: HashMap<String, ast::Tipo> = ctor
+            .parametros
+            .iter()
+            .map(|p| {
+                (
+                    p.nome.clone(),
+                    self.type_checker
+                        .normalize_tipo_ro(&p.tipo, &self.namespace_path)
+                        .0,
+                )
+            })
+            .collect();
         let mut sub = BytecodeGenerator {
             programa: &sub_prog,
+            root_programa: self.root_programa,
             type_checker: self.type_checker,
             namespace_path: self.namespace_path.clone(),
             bytecode_instructions: Vec::new(),
@@ -28,6 +41,9 @@ impl<'a> BytecodeGenerator<'a> {
                     .map(|p| p.nome.clone())
                     .collect::<HashSet<String>>(),
             ),
+            capture_stack: Vec::new(),
+            var_tipos: ctor_var_tipos,
+            current_return_type: None,
         };
         let corpo = sub.generate();
         let mut corpo_com_defaults = Vec::new();
@@ -92,6 +108,7 @@ impl<'a> BytecodeGenerator<'a> {
                 };
                 let mut sub = BytecodeGenerator {
                     programa: &sub_prog,
+                    root_programa: self.root_programa,
                     type_checker: self.type_checker,
                     namespace_path: new_path,
                     bytecode_instructions: Vec::new(),
@@ -99,6 +116,9 @@ impl<'a> BytecodeGenerator<'a> {
                     construtor_params_por_classe: self.construtor_params_por_classe.clone(),
                     current_class_name: None,
                     current_params: None,
+                    capture_stack: Vec::new(),
+                    var_tipos: HashMap::new(),
+                    current_return_type: None,
                 };
                 self.bytecode_instructions.extend(sub.generate());
             }
@@ -228,16 +248,43 @@ impl<'a> BytecodeGenerator<'a> {
                     ))],
                 };
 
+                let func_var_tipos: HashMap<String, ast::Tipo> = func_def
+                    .parametros
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.nome.clone(),
+                            self.type_checker
+                                .normalize_tipo_ro(&p.tipo, &self.namespace_path)
+                                .0,
+                        )
+                    })
+                    .collect();
+                let func_ret_tipo = func_def
+                    .tipo_retorno
+                    .as_ref()
+                    .map(|r| self.type_checker.normalize_tipo_ro(r, &self.namespace_path).0);
+
                 // b) gera corpo
                 let mut sub = BytecodeGenerator {
                     programa: &sub_programa,
+                    root_programa: self.root_programa,
                     type_checker: self.type_checker,
                     namespace_path: self.namespace_path.clone(),
                     bytecode_instructions: Vec::new(),
                     props_por_classe: self.props_por_classe.clone(),
                     construtor_params_por_classe: self.construtor_params_por_classe.clone(),
                     current_class_name: None,
-                    current_params: None,
+                    current_params: Some(
+                        func_def
+                            .parametros
+                            .iter()
+                            .map(|p| p.nome.clone())
+                            .collect::<HashSet<String>>(),
+                    ),
+                    capture_stack: Vec::new(),
+                    var_tipos: func_var_tipos,
+                    current_return_type: func_ret_tipo,
                 };
                 let mut corpo = sub.generate(); // inclui HALT
                 if !matches!(corpo.last(), Some(op) if op == "RETURN") {
@@ -265,8 +312,9 @@ impl<'a> BytecodeGenerator<'a> {
                 self.generate_comando(cmd);
             }
 
-            // Interfaces não geram bytecode diretamente; usadas apenas pelo verificador de tipos
-            ast::Declaracao::DeclaracaoInterface(_iface) => {}
+            // Interfaces e delegados não geram bytecode diretamente; usados apenas pelo verificador de tipos
+            ast::Declaracao::DeclaracaoInterface(_)
+            | ast::Declaracao::DeclaracaoDelegado(_) => {}
 
             // Ignora outras declarações por enquanto
             _ => { /* Fazer nada ou adicionar tratamento para outros comandos */ }
@@ -282,8 +330,25 @@ impl<'a> BytecodeGenerator<'a> {
             ))],
         };
 
+        let metodo_var_tipos: HashMap<String, ast::Tipo> = metodo
+            .parametros
+            .iter()
+            .map(|p| {
+                (
+                    p.nome.clone(),
+                    self.type_checker
+                        .normalize_tipo_ro(&p.tipo, &self.namespace_path)
+                        .0,
+                )
+            })
+            .collect();
+        let metodo_ret_tipo = metodo
+            .tipo_retorno
+            .as_ref()
+            .map(|r| self.type_checker.normalize_tipo_ro(r, &self.namespace_path).0);
         let mut sub = BytecodeGenerator {
             programa: &sub_prog,
+            root_programa: self.root_programa,
             type_checker: self.type_checker,
             namespace_path: self.namespace_path.clone(),
             bytecode_instructions: Vec::new(),
@@ -297,6 +362,9 @@ impl<'a> BytecodeGenerator<'a> {
                     .map(|p| p.nome.clone())
                     .collect::<HashSet<String>>(),
             ),
+            capture_stack: Vec::new(),
+            var_tipos: metodo_var_tipos,
+            current_return_type: metodo_ret_tipo,
         };
         let mut corpo = sub.generate();
 
@@ -350,8 +418,25 @@ impl<'a> BytecodeGenerator<'a> {
             ))],
         };
 
+        let metodo_var_tipos: HashMap<String, ast::Tipo> = metodo
+            .parametros
+            .iter()
+            .map(|p| {
+                (
+                    p.nome.clone(),
+                    self.type_checker
+                        .normalize_tipo_ro(&p.tipo, &self.namespace_path)
+                        .0,
+                )
+            })
+            .collect();
+        let metodo_ret_tipo = metodo
+            .tipo_retorno
+            .as_ref()
+            .map(|r| self.type_checker.normalize_tipo_ro(r, &self.namespace_path).0);
         let mut sub = BytecodeGenerator {
             programa: &sub_prog,
+            root_programa: self.root_programa,
             type_checker: self.type_checker,
             namespace_path: self.namespace_path.clone(),
             bytecode_instructions: Vec::new(),
@@ -365,6 +450,9 @@ impl<'a> BytecodeGenerator<'a> {
                     .map(|p| p.nome.clone())
                     .collect::<HashSet<String>>(),
             ),
+            capture_stack: Vec::new(),
+            var_tipos: metodo_var_tipos,
+            current_return_type: metodo_ret_tipo,
         };
         let mut corpo = sub.generate();
 

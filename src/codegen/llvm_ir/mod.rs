@@ -6,11 +6,47 @@ pub mod expressoes;
 pub mod async_gen;
 pub mod conversoes;
 pub mod nativos;
+pub mod excecoes;
 
 use crate::ast;
 use std::collections::{HashMap, HashSet};
 use crate::library_loader::LibSimbolo;
 use crate::type_checker;
+
+/// Fase atual de um `tente` durante a geração do corpo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EhFase {
+    /// Executando o bloco `tente { ... }`.
+    Corpo,
+    /// Executando dispatch de `capture` ou corpo de um `capture`.
+    Captura,
+    /// Executando o bloco `finalmente`.
+    Finalmente,
+}
+
+/// Contexto de EH de um `tente`/`capture`/`finalmente` em geração.
+#[derive(Debug, Clone)]
+pub(crate) struct EhTenteCtx {
+    /// Landing pad das instruções protegidas do corpo `tente`.
+    pub lpad_main: String,
+    /// Landing pad para exceções dentro de captures/filtros.
+    pub lpad_cap: String,
+    /// Landing pad para exceções dentro do `finalmente`.
+    pub lpad_fin: String,
+    /// Label de entrada do bloco `finalmente`.
+    pub finally_entry: String,
+    /// Label logo após o `finalmente` (dispatch de `%eh.state`).
+    pub after_finally: String,
+    /// Label de continuação normal do `tente`.
+    pub cont: String,
+    /// Alloca `{ ptr, i32 }` que guarda o resultado do landing pad pendente.
+    pub lpad_slot: String,
+    /// Landing pad ativo do `tente` pai no momento em que este começou
+    /// (usado para propagar `__cxa_rethrow` ao handler externo).
+    pub outer_lpad: Option<String>,
+    /// Fase atual deste `tente`.
+    pub phase: EhFase,
+}
 
 
 /// O gerador de código para o alvo LLVM IR.
@@ -39,6 +75,21 @@ pub struct LlvmGenerator<'a> {
     /// Símbolos de trampolins que adaptam funções assíncronas da linguagem à
     /// assinatura `void* (void*)` exigida pelo runtime C.
     async_wrapper_symbols: HashMap<String, String>,
+    /// Pilha de `tente` atualmente abertos na função em geração.
+    eh_stack: Vec<EhTenteCtx>,
+    /// Se os allocas de estado de EH já foram emitidos na função atual.
+    eh_allocas_done: bool,
+    /// Nomes fixos dos allocas de EH por função.
+    eh_state_slot: String,
+    eh_caught_slot: String,
+    eh_resume_ptr_slot: String,
+    eh_ret_slot: String,
+    /// Tipo LLVM de retorno da função atual ("" = void / não definido).
+    eh_ret_llvm: String,
+    /// Tipo AST de retorno da função atual (para coerção do valor pendente).
+    eh_ret_ast: ast::Tipo,
+    /// Bindings de `capture` ativos: (índice em eh_stack, nome da variável).
+    capture_stack: Vec<(usize, String)>,
 }
 
 impl<'a> LlvmGenerator<'a> {
@@ -63,6 +114,15 @@ impl<'a> LlvmGenerator<'a> {
             applied_class_insts: HashMap::new(),
             applied_iface_insts: HashMap::new(),
             async_wrapper_symbols: HashMap::new(),
+            eh_stack: Vec::new(),
+            eh_allocas_done: false,
+            eh_state_slot: "%eh.state".to_string(),
+            eh_caught_slot: "%eh.caught".to_string(),
+            eh_resume_ptr_slot: "%eh.resume_ptr".to_string(),
+            eh_ret_slot: "%eh.ret".to_string(),
+            eh_ret_llvm: String::new(),
+            eh_ret_ast: ast::Tipo::Vazio,
+            capture_stack: Vec::new(),
         }
     }
 
@@ -106,8 +166,22 @@ impl<'a> LlvmGenerator<'a> {
         self.body = String::new();
         self.variables.clear();
 
-        self.body.push_str("define i32 @main() {\n");
+        let main_usa_eh = self.programa.declaracoes.iter().any(|d| match d {
+            ast::Declaracao::Comando(c) => Self::comandos_usam_excecao(std::slice::from_ref(c)),
+            _ => false,
+        });
+        let personality = if main_usa_eh {
+            " personality ptr @__gxx_personality_seh0"
+        } else {
+            ""
+        };
+        self.begin_function_eh(ast::Tipo::Inteiro, "i32".to_string());
+
+        self.body.push_str(&format!("define i32 @main(){} {{\n", personality));
         self.body.push_str("entry:\n");
+        if main_usa_eh {
+            self.ensure_eh_allocas();
+        }
 
         // Comandos globais (top-level) no namespace raiz
         for decl in &self.programa.declaracoes {
@@ -232,6 +306,46 @@ impl<'a> LlvmGenerator<'a> {
             .push_str("declare i8* @porsol_obj_new(i8*)\n");
         self.header
             .push_str("declare i32 @porsol_texto_cmp(i8*, i8*)\n");
+        // ABI de exceções C++ (Itanium sobre SEH no alvo Windows): usado por
+        // `tente`/`capture`/`finalmente`/`falhe`. Todas as exceções Por do Sol
+        // compartilham o typeinfo @.porsol_tinfo; o dispatch por classe é
+        // feito pelo codegen via vtable do objeto. O bloco só é emitido
+        // quando o programa usa exceções: @.porsol_tinfo referencia o vtable
+        // de __class_type_info, que só existe em libc++abi.
+        if crate::codegen::programa_usa_excecoes(self.programa) {
+            self.header
+                .push_str("declare ptr @__cxa_allocate_exception(i64)\n");
+            self.header
+                .push_str("declare void @__cxa_throw(ptr, ptr, ptr) noreturn\n");
+            self.header.push_str("declare ptr @__cxa_begin_catch(ptr)\n");
+            self.header.push_str("declare void @__cxa_end_catch()\n");
+            self.header
+                .push_str("declare void @__cxa_rethrow() noreturn\n");
+            // Retomada de exceção com destino explícito (invoke): evita que o
+            // `resume` seja re-associado ao landing pad interno pelo LSDA.
+            self.header
+                .push_str("declare void @porsol_rethrow(ptr) noreturn\n");
+            // Exceções da stdlib (Sistema.Erros): nativos C registram
+            // uma exceção pendente consumida após cada chamada nativa
+            // dentro de `tente`; o teste de tipo usa o FQN do PorsolObj.
+            self.header
+                .push_str("declare ptr @porsol_take_exc()\n");
+            self.header
+                .push_str("declare i32 @porsol_obj_is_a(i8*, i8*)\n");
+            self.header
+                .push_str("declare i64 @porsol_obj_sizeof()\n");
+            self.header
+                .push_str("declare i32 @__gxx_personality_seh0(...)\n");
+            self.header.push_str(
+                "@_ZTVN10__cxxabiv117__class_type_infoE = external global [0 x ptr]\n",
+            );
+            self.header.push_str(
+                "@.porsol_tsn = private unnamed_addr constant [12 x i8] c\"Porsol.Erro\\00\", align 1\n",
+            );
+            self.header.push_str(
+                "@.porsol_tinfo = constant { ptr, ptr } { ptr getelementptr inbounds (ptr, ptr @_ZTVN10__cxxabiv117__class_type_infoE, i64 2), ptr @.porsol_tsn }, align 8\n",
+            );
+        }
     }
 
     fn declare_external_functions(&mut self) {
